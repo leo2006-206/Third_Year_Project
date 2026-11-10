@@ -111,10 +111,11 @@ def run_stats(csv: Path) -> dict:
     }
 
 
-def load(run_dir: Path, features=None, policy=None) -> pd.DataFrame:
+def load(run_dir: Path, features=None, policy=None, multi=False) -> pd.DataFrame:
     """[Dishonest I/O] One row per run: policy, run, the four statistics, fail.
     features None = no-feature runs only; [] = also every feature run; [labels] = also those.
-    A feature run's 'policy' is '<policy>+<label>'. policy keeps only that policy's runs."""
+    A feature run's 'policy' is '<policy>+<label>'. policy keeps only that policy's runs.
+    multi = also keep multi-feature runs (default skip, D104; --multi for e.g. the ideal PSC show 11-10)."""
     rows, skipped = [], set()
     pattern = RUN_FILE if features is None else FEATURE_FILE
     for csv in sorted(run_dir.glob("*.csv")):
@@ -124,7 +125,7 @@ def load(run_dir: Path, features=None, policy=None) -> pd.DataFrame:
         feat = m.groupdict().get("features", "none")
         if feat != "none" and features and feat not in features:
             continue
-        if feat != "none" and not single(feat):  # pair / multi-feature run: not in these plots
+        if feat != "none" and not multi and not single(feat):  # pair / multi-feature run: not in these plots
             skipped.add(feat)
             continue
         name = m["policy"] if feat == "none" else f"{m['policy']}+{feat}"
@@ -285,8 +286,9 @@ def main():
         help="also read feature runs <policy>_<LABEL>_<N>.csv (no LABEL = all of them)",
     )
     ap.add_argument("--policy", help="keep only this policy (with its feature runs)")
+    ap.add_argument("--multi", action="store_true", help="also plot multi-feature runs (default: singles only, D104)")
     args = ap.parse_args()
-    runs = load(args.run_dir, args.features, args.policy)
+    runs = load(args.run_dir, args.features, args.policy, args.multi)
     if runs.empty:
         sys.exit(f"no matching run csv files in {args.run_dir}")
     summary = summarise(runs)
@@ -294,6 +296,8 @@ def main():
     d = args.run_dir.resolve()
     title = d.name if d.parent.name == "stat" else f"{d.parent.name}_{d.name}"
     print_table(summary, title)
+    if "psc_ideal" in d.parts:  # ideal-world fake show (D95 / D107), 11-10
+        title += " - IDEAL-WORLD (FAKE) SHOW, not realistic"
     shown = summary.drop(index=args.exclude, errors="ignore")
     if args.features is None:
         plot(shown, title, args.out or Path(__file__).parent / f"latency_{title}.png")
@@ -303,7 +307,7 @@ def main():
             shown,
             title,
             args.out or Path(__file__).parent / "feature_plot" / f"latency_features_{title}.png",
-            heading=f"{who} with no feature vs {who} + one feature",
+            heading=f"{who} with no feature vs {who} + " + ("features" if args.multi else "one feature"),
             cut=False,
         )
 

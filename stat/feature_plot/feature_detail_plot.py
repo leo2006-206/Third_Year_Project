@@ -229,15 +229,15 @@ def psc_metrics(csv: Path, df: pd.DataFrame, log: str) -> dict:
     return r
 
 
-def load(run_dir: Path, policy: str) -> pd.DataFrame:
+def load(run_dir: Path, policy: str, multi: bool = False) -> pd.DataFrame:
     """[Dishonest I/O] Per bar ('mct', 'mct+Slru', ...): mean over its runs of every metric.
-    Single-feature runs only (latency_plot.SINGLES); pair runs are skipped and listed."""
+    Single-feature runs only (latency_plot.SINGLES); pair runs are skipped and listed, unless multi (--multi, 11-10)."""
     rows, skipped = [], set()
     for csv in sorted(run_dir.glob(f"{policy}_*.csv")):
         m = FEATURE_FILE.match(csv.name)
         if not m or m["policy"] != policy:
             continue
-        if m["features"] != "none" and not single(m["features"]):  # pairs: analysed separately
+        if m["features"] != "none" and not multi and not single(m["features"]):  # pairs: analysed separately
             skipped.add(m["features"])
             continue
         name = policy if m["features"] == "none" else f"{policy}+{m['features']}"
@@ -353,7 +353,7 @@ def queue_marker(ax, s, fs):
                 fontweight="bold", zorder=5, bbox={"fc": SURF, "ec": "none", "alpha": 0.85, "pad": 1})
 
 
-def plot(s: pd.DataFrame, title: str, out: Path):
+def plot(s: pd.DataFrame, title: str, out: Path, multi: bool = False):
     """[Honest] One stacked bar per run type: mean time per request over all requests (hit = 0)."""
     fig, ax = plt.subplots(figsize=(max(12, 1.25 * len(s) + 2), 7.5), facecolor=SURF)  # 15+ bars: widen (11-09)
     ymax = s[[f"all_{c}" for c, *_ in PARTS]].sum(axis=1).max() * 1.22  # headroom: legend row
@@ -367,15 +367,15 @@ def plot(s: pd.DataFrame, title: str, out: Path):
            "its wait)", "s per request")
     h, l = ax.get_legend_handles_labels()
     ax.legend(h, l, fontsize=FS_TICK - 1, frameon=False, loc="upper center", ncol=len(h))
-    fig.suptitle(f"{s.index[0]} with no feature vs + one feature: {title}", fontsize=FS_TITLE - 2,
+    fig.suptitle(f"{s.index[0]} with no feature vs + " + ("features" if multi else "one feature") + f": {title}", fontsize=FS_TITLE - 2,
                  color=INK)
     fig.text(0.01, 0.01, QUEUE_NOTE + "\nmean over runs ("
              + ", ".join(f"{t} {int(n)}" for t, n in zip(ticks, s["runs"]))
              + "), whisker = std over runs (2+ runs only); status 200, body left out\nSlru/Slfu/B6lru/B8lru/B8lfu = segment cache, Alru/Alfu = asset "
              "cache, C = coalescing, P = prefetch,\nPSC<heavy><small|save> = partial segment cache; "
-             "single-feature runs only (pairs analysed separately)",
+             + ("multi-feature runs included (--multi)" if multi else "single-feature runs only (pairs analysed separately)"),
              ha="left", fontsize=FS_TICK - 3, color=MUTED)
-    fig.subplots_adjust(left=0.08 * 12 / fig.get_figwidth(), right=0.98, top=0.88,
+    fig.subplots_adjust(left=0.08 * 12 / fig.get_figwidth(), right=0.98, top=0.84 if "\n" in title else 0.88,
                         bottom=0.21 if len(s) > 10 else 0.13)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=140)
@@ -387,14 +387,17 @@ def main():
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--policy", default="mct")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--multi", action="store_true", help="also multi-feature runs (default singles only, D104)")
     args = ap.parse_args()
-    s = load(args.run_dir, args.policy)
+    s = load(args.run_dir, args.policy, args.multi)
     if s.empty:
         sys.exit(f"no {args.policy}_<label>_<N>.csv files in {args.run_dir}")
     d = args.run_dir.resolve()
     title = d.name if d.parent.name == "stat" else f"{d.parent.name}_{d.name}"
     print_tables(s, title)
-    plot(s, title, args.out or Path(__file__).parent / f"feature_detail_{title}.png")
+    if "psc_ideal" in d.parts:  # ideal-world fake show (D95 / D107)
+        title += "\nIDEAL-WORLD (FAKE) SHOW, not realistic"  # 2nd line: one line clips at 12 in
+    plot(s, title, args.out or Path(__file__).parent / f"feature_detail_{title}.png", args.multi)
 
 
 if __name__ == "__main__":

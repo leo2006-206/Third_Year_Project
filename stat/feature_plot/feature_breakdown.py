@@ -22,7 +22,7 @@ import numpy as np
 
 from feature_detail_plot import (PARTS, QUEUE_NOTE, bar_colour, finish, load, queue_marker, rank_badges, short, stacked,
                                  INK, MUTED, SURF)
-from latency_plot import single  # importable: feature_detail_plot puts stat/ on sys.path
+from latency_plot import FEATURE_STYLE, single  # importable: feature_detail_plot puts stat/ on sys.path
 
 FS_TITLE, FS_LABEL, FS_TICK, FS_VALUE = 18, 14, 12, 11
 # left panel groups: (label, part columns summed)
@@ -43,7 +43,7 @@ PF_COLOUR = "#5c1a3c"  # prefetch render part (log), dark rose: not a feature co
 
 
 def groups(kind):
-    return GROUPS_COAL if kind == "coalesce" else GROUPS
+    return GROUPS_COAL if kind in ("coalesce", "multicp") else GROUPS  # multicp = multi with C / P runs (11-10)
 
 
 def relative(s, base, kind):
@@ -66,7 +66,7 @@ def extra(s, base, kind):
     for bar in s.index:
         out[bar] = []
         for g, cols in groups(kind):
-            col = EXTRA.get(g) if kind == "coalesce" else None
+            col = EXTRA.get(g) if kind in ("coalesce", "multicp") else None
             if not (col and col in s.columns):
                 out[bar].append(0.0)  # group without a prefetch part (queue, follower, total)
                 continue
@@ -80,6 +80,8 @@ def hit_entries(s, kind):
     hit ratio = hit / (hit + miss); kind 'segment': requests (B: + hits per bin), 'asset': files,
     all sites summed."""
     out = []
+    if kind.startswith("multi"):  # multi-feature overview (11-10): no per-feature hit line
+        return out
     for bar in s.index[1:]:
         r = s.loc[bar]
         if kind == "coalesce":
@@ -131,7 +133,7 @@ def hit_cols(kind):
 
 
 def hit_rows(s, kind):
-    return -(-(len(s) - 1) // hit_cols(kind))
+    return 0 if kind.startswith("multi") else -(-(len(s) - 1) // hit_cols(kind))
 
 
 def draw_hit_line(fig, s, kind, x0=0.05, y_last=None):
@@ -204,7 +206,9 @@ def plot(s, title, out, feature_name, kind, names):
     finish(left, f"Each latency part vs {base} with no feature (= 100 %; dashed line)",
            "% of no feature")
     h, l = left.get_legend_handles_labels()
-    left.legend(h, l, fontsize=FS_TICK, frameon=False, loc="upper center", ncol=len(h))
+    many = len(h) > 6  # 7+ entries (multi plots, 11-10): smaller + tighter, else wider than the panel
+    left.legend(h, l, fontsize=FS_TICK - (2 if many else 0), frameon=False, loc="upper center", ncol=len(h),
+                columnspacing=0.8 if many else 2.0, handlelength=1.5 if many else 2.0)
     # right: stacked seconds
     ymax = s[[f"all_{c}" for c, *_ in PARTS]].sum(axis=1).max() * 1.25  # headroom: legend row
     stacked(right, s, "all", ymax, s["sd"])
@@ -217,7 +221,11 @@ def plot(s, title, out, feature_name, kind, names):
     fig.suptitle(f"{base} + {feature_name.lower()} vs {base} alone: {title}", fontsize=FS_TITLE,
                  color=INK)
     draw_hit_line(fig, s, kind)
-    unit = {"segment": "hit ratio = hit / (hit + miss) over requests (a segment cache hit = 0 s)",
+    multi_note = "every run label in this run dir (single + multi-feature runs); per-feature hit details: the family plots"
+    unit = {"multi": multi_note,
+            "multicp": multi_note + "\nfollower = answered by an identical in-flight render (C) or a prefetch (P), latency = follower "
+                       "wait; left work / asset: + prefetch renders' site work / asset (main log, dark rose hatched)",
+            "segment": "hit ratio = hit / (hit + miss) over requests (a segment cache hit = 0 s)",
             "asset": "hit ratio = hit / (hit + miss) over asset files, all sites summed",
             "coalesce": "follower = request answered by an identical in-flight render (C) or a "
                         "prefetch (P), its latency = follower wait; prefetch read = 1+ follower\n"
@@ -234,7 +242,7 @@ def plot(s, title, out, feature_name, kind, names):
              "left out; mean over runs (" + ", ".join(f"{short(b)} {int(n)}" for b, n in s["runs"].items())
              + "), whisker = std over runs (2+ runs only)", ha="left", fontsize=FS_TICK - 2, color=MUTED)
     fig.subplots_adjust(left=0.05, right=0.99, top=0.88,
-                        bottom=0.145 + {"coalesce": 0.05, "psc": 0.065}.get(kind, 0.02) + hit_dy(kind) * hit_rows(s, kind),
+                        bottom=0.145 + {"coalesce": 0.05, "psc": 0.065, "multicp": 0.02}.get(kind, 0.02) + hit_dy(kind) * hit_rows(s, kind),
                         wspace=0.14)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=140)
@@ -259,7 +267,7 @@ def print_table(s, title, kind):
     print("queue per site render (client + prefetch renders): "
           + ", ".join(f"{short(b)} {s.loc[b, 'q_render']:.2f} s ({100 * s.loc[b, 'q_render'] / s.loc[base, 'q_render']:.0f}%)"
                       for b in s.index))
-    if kind == "coalesce":
+    if kind in ("coalesce", "multicp"):
         ext = extra(s, base, kind)
         print("prefetch renders (main log '[PREFETCH] done'; not in the csv): s per client request "
               "and % of none's group; site total s")
@@ -286,7 +294,7 @@ def print_table(s, title, kind):
               "create rows, full = same kind in none; model_save = mean predicted save of rebuilds (log); "
               "delta / net = site s per run vs none (< 0 = saved)\n" + t.T.round(2).to_string())
     print("sd = std over runs of the total (nan = 1 run); rank 1 = lowest total (badges on the plot)"
-          + ("; followerwait % = of none's total" if kind == "coalesce" else ""))
+          + ("; followerwait % = of none's total" if kind in ("coalesce", "multicp") else ""))
 
 
 def main(labels, feature_name, prefix, doc, names=None):
@@ -296,13 +304,21 @@ def main(labels, feature_name, prefix, doc, names=None):
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--policy", default="mct")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--extra", nargs="+", default=[], metavar="LABEL",
+                    help="multi-feature labels appended after the family (opt-in, 11-10; default singles only, D104)")
     args = ap.parse_args()
     assert all(single(l) for l in labels), f"family plots take single features only: {labels}"
-    s = load(args.run_dir, args.policy)
+    labels = list(labels) + args.extra
+    s = load(args.run_dir, args.policy, multi=bool(args.extra) or prefix == "multi")
+    if prefix == "multi" and not labels:  # every label present, FEATURE_STYLE order, unknown ones last (11-10)
+        have = [b.split("+", 1)[1] for b in s.index if "+" in b]
+        labels = [l for l in FEATURE_STYLE if l in have] + sorted(l for l in have if l not in FEATURE_STYLE)
     keep = [args.policy] + [f"{args.policy}+{l}" for l in labels]
     s = s.loc[[b for b in keep if b in s.index]]
     if args.policy not in s.index or len(s) < 2:
         sys.exit(f"need {args.policy}_none_N and one of {labels} runs in {args.run_dir}")
+    if prefix == "multi" and (s.loc[s.index[1:], "all_follow"] > 0).any():
+        prefix = "multicp"  # C / P runs present: follower group + prefetch render parts (11-10)
     d = args.run_dir.resolve()
     title = d.name if d.parent.name == "stat" else f"{d.parent.name}_{d.name}"
     print_table(s, title, prefix)
