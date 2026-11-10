@@ -561,7 +561,7 @@ mod test {
     use super::*;
     use crate::lib_main_state::Psc;
     use rust_obm::cost_predict::CostPredictor;
-    use rust_obm::mod_feature::{CachePolicy, CutPick, CutTable, PolicyCache, PscPolicy};
+    use rust_obm::mod_feature::{CachePolicy, CutTable, PolicyCache, PscPolicy};
     use rust_obm::mod_load_balancer::config::{Config, Decode, Encode, Render};
     use rust_obm::mod_load_balancer::{OffloadSite, RoundRobinLB};
     use smol::io::{AsyncReadExt, AsyncWriteExt};
@@ -630,9 +630,9 @@ mod test {
             policy: PscPolicy::new(
                 CutTable::from_csv(CUTS).unwrap(),
                 0.5,
+                1.0,
                 1,
                 600.0,
-                CutPick::Smallest,
             ),
             store: PolicyCache::new(&dir, 1 << 20, CachePolicy::Lfu).unwrap(),
             mib: 1,

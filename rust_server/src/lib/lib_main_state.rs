@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rust_obm::cost_lookup::CostLookup;
 use rust_obm::cost_predict::CostPredictor;
 use rust_obm::mod_feature::{
-    BinCache, CachePolicy, Coalescer, CutPick, CutTable, MergedPrefetch, PolicyCache, PscPolicy,
+    BinCache, CachePolicy, Coalescer, CutTable, MergedPrefetch, PolicyCache, PscPolicy,
     SegmentCache,
 };
 use rust_obm::mod_load_balancer::base_balancer::{LoadBalancer, LoadBalancerPolicy};
@@ -176,7 +176,7 @@ impl Psc {
         predict_any(&self.cost, path, &self.ref_site)
     }
 
-    /// For the startup line, e.g. "50 MiB lfu, heavy 1 s, thr 2, window 600 s, pick smallest, ..."
+    /// For the startup line, e.g. "50 MiB lfu, step rule start 1 s step 1 s, thr 2, window 600 s, ..."
     pub fn describe(&self) -> String {
         format!(
             "{} MiB {}, {}",
@@ -329,10 +329,11 @@ pub fn prefetch_loader() -> io::Result<Option<MergedPrefetch>> {
 }
 
 /// [Dishonest I/O] Partial segment cache from env vars, None = off:
-/// OBM_PSC_MIB (store budget MiB; unset / 0 = off), OBM_PSC_HEAVY_S (REQUIRED when on, no default:
-/// create only cuts that save at least this, s per reuse, e.g. 0.5 / 1 / 2), OBM_PSC_THR
-/// (default 2 requests in the window), OBM_PSC_WINDOW_S (default 600), OBM_PSC_PICK
-/// (smallest | save, default smallest), OBM_PSC_POLICY (lru | lfu, default lfu), OBM_PSC_DIR
+/// OBM_PSC_MIB (store budget MiB; unset / 0 = off), step rule (D108): OBM_PSC_HEAVY_S (REQUIRED when
+/// on, no default: the target cut starts at the first cut saving at least this, s per reuse, > 0)
+/// and OBM_PSC_STEP_S (REQUIRED when on: a bigger cut only if it saves at least this much more),
+/// OBM_PSC_THR (default 2 requests in the window), OBM_PSC_WINDOW_S (default 600),
+/// OBM_PSC_POLICY (lru | lfu, default lfu), OBM_PSC_DIR
 /// (default /tmp/obm_cache/psc, emptied at start), OBM_PSC_CUTS (default
 /// /app/stat_predict/psc_cuts.csv), cost model from OBM_COST_COEF / OBM_COST_FEATURES.
 pub fn psc_loader() -> io::Result<Option<Psc>> {
@@ -345,8 +346,21 @@ pub fn psc_loader() -> io::Result<Option<Psc>> {
     let heavy_s = util::env_parse::<f64>("OBM_PSC_HEAVY_S")?.ok_or_else(|| {
         invalid("OBM_PSC_MIB is set: OBM_PSC_HEAVY_S is required (e.g. 0.5, 1, 2)".into())
     })?;
-    if !heavy_s.is_finite() || heavy_s < 0.0 {
-        return Err(invalid(format!("OBM_PSC_HEAVY_S={heavy_s}: expected >= 0")));
+    if !heavy_s.is_finite() || heavy_s <= 0.0 {
+        return Err(invalid(format!("OBM_PSC_HEAVY_S={heavy_s}: expected > 0")));
+    }
+    let step_s = util::env_parse::<f64>("OBM_PSC_STEP_S")?.ok_or_else(|| {
+        invalid("OBM_PSC_MIB is set: OBM_PSC_STEP_S is required (e.g. 1)".into())
+    })?;
+    if !step_s.is_finite() || step_s <= 0.0 {
+        return Err(invalid(format!("OBM_PSC_STEP_S={step_s}: expected > 0")));
+    }
+    if std::env::var_os("OBM_PSC_PICK").is_some() {
+        return Err(invalid(
+            "OBM_PSC_PICK was removed (11-10, D108): the cut is chosen by the step rule \
+             (OBM_PSC_HEAVY_S start + OBM_PSC_STEP_S): unset OBM_PSC_PICK"
+                .into(),
+        ));
     }
     let thr = util::env_parse::<usize>("OBM_PSC_THR")?.unwrap_or(2);
     if thr == 0 {
@@ -358,7 +372,6 @@ pub fn psc_loader() -> io::Result<Option<Psc>> {
             "OBM_PSC_WINDOW_S={window_s}: expected > 0"
         )));
     }
-    let pick = util::env_parse::<CutPick>("OBM_PSC_PICK")?.unwrap_or(CutPick::Smallest);
     let policy = util::env_parse::<CachePolicy>("OBM_PSC_POLICY")?.unwrap_or(CachePolicy::Lfu);
     let dir = std::env::var("OBM_PSC_DIR").unwrap_or_else(|_| "/tmp/obm_cache/psc".to_string());
     let cuts = std::env::var("OBM_PSC_CUTS")
@@ -368,7 +381,7 @@ pub fn psc_loader() -> io::Result<Option<Psc>> {
     let store = PolicyCache::new(&dir, mib << 20, policy)
         .map_err(|e| io::Error::new(e.kind(), format!("PSC store dir {dir}: {e}")))?;
     Ok(Some(Psc {
-        policy: PscPolicy::new(table, heavy_s, thr, window_s, pick),
+        policy: PscPolicy::new(table, heavy_s, step_s, thr, window_s),
         store,
         mib,
         cost: load_cost_model()?,

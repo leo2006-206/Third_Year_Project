@@ -11,5 +11,5 @@ pub use base_cache::{CachePolicy, PolicyCache};
 pub use bin_cache::{Bin, BinCache};
 pub use coalescing::{Coalescer, Follower, Leader, Role};
 pub use merged_prefetch::MergedPrefetch;
-pub use partial_cache::{Candidate, Costs, Creating, Cut, CutPick, CutTable, Plan, PscPolicy};
+pub use partial_cache::{Candidate, Costs, Creating, Cut, CutTable, Plan, PscPolicy, step_target};
 pub use segment_cache::SegmentCache;

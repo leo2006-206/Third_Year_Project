@@ -14,14 +14,16 @@
 //! - `<k>+<n>` REBUILD: the bottom comes from the cached sub (pushed with the job), roots k..n-1
 //!   are rendered on top.
 //!
-//! [`PscPolicy::decide`] on a segment cache miss (same rule as temp/psc_study online()):
+//! [`PscPolicy::decide`] on a segment cache miss:
 //! 1. a cut whose sub is cached and saves time -> Rebuild from the one with the biggest save;
-//! 2. else count the request in every cut's popularity window, and create (Pair) one that saves
-//!    at least heavy, was seen at least thr times in the window, is not cached and not being
-//!    created: the smallest k
-//!    ([`CutPick::Smallest`], max sharing) or the biggest save ([`CutPick::BiggestSave`]);
+//! 2. else the request's TARGET cut, from the cost model only (STEP RULE, user 11-10, D108): start at
+//!    the smallest k that saves at least `start_s`, then take the next cut while it saves at least
+//!    `step_s` MORE than the current one (stop at the first smaller gain). Fixed per kind and
+//!    segment, so it never depends on what is in flight. Count the request in the target's
+//!    popularity window; create (Pair) the target once seen `thr` times, unless it is being created;
 //! 3. else Plain (normal full request). A sub being created is not waited for (PSC coalescing
-//!    off): other requests for it render normally until it is stored.
+//!    off): other requests for it render normally until it is stored; no other cut is created
+//!    meanwhile (the old 'smallest FREE cut' pick made a duplicate larger-k sub then, 11-10 smoke).
 //!
 //! save = cost(full) - cost(rebuild), from the caller's cost function (the cost model on a
 //! reference site, machine-neutral). The module is honest: the clock (`now_s`) and the cost are
@@ -160,35 +162,15 @@ impl CutTable {
     }
 }
 
-/// Which cut to create when several qualify
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CutPick {
-    /// smallest k: the shortest bottom = shared by the most requests (D65, default)
-    Smallest,
-    /// the cut that saves the most per reuse
-    BiggestSave,
-}
-
-impl std::fmt::Display for CutPick {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            CutPick::Smallest => "smallest",
-            CutPick::BiggestSave => "save",
-        })
+/// [Honest] The step rule: index (into `saves`, cuts in k order) of the target cut, or None if no
+/// cut saves `start_s`. Start at the first cut with save >= start_s, then move to the next cut
+/// while its save is at least `step_s` above the current one.
+pub fn step_target(saves: &[f64], start_s: f64, step_s: f64) -> Option<usize> {
+    let mut i = saves.iter().position(|&s| s >= start_s)?;
+    while i + 1 < saves.len() && saves[i + 1] - saves[i] >= step_s {
+        i += 1;
     }
-}
-
-impl std::str::FromStr for CutPick {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "smallest" => Ok(CutPick::Smallest),
-            "save" => Ok(CutPick::BiggestSave),
-            other => Err(format!(
-                "unknown PSC cut pick '{other}' (expected smallest | save)"
-            )),
-        }
-    }
+    Some(i)
 }
 
 /// One cut of one request, ready to use
@@ -264,13 +246,14 @@ impl Drop for Creating<'_> {
 
 pub struct PscPolicy {
     table: CutTable,
-    /// create only cuts that save at least this (s per reuse)
-    heavy_s: f64,
+    /// step rule: the target starts at the first cut saving at least this (s per reuse)
+    start_s: f64,
+    /// step rule: a bigger cut only if it saves at least this much more than the current target
+    step_s: f64,
     /// create only after this many requests for the cut in the window (this one included)
     thr: usize,
     window_s: f64,
-    pick: CutPick,
-    /// arrival times (s, `now_s` clock) per sub key, only requests that were not rebuilt
+    /// arrival times (s, `now_s` clock) per target sub key, only requests that were not rebuilt
     seen: Mutex<HashMap<String, VecDeque<f64>>>,
     /// sub keys whose pair is in flight
     creating: Mutex<HashSet<String>>,
@@ -279,27 +262,27 @@ pub struct PscPolicy {
 
 impl PscPolicy {
     /// [Honest] Empty popularity table.
-    pub fn new(table: CutTable, heavy_s: f64, thr: usize, window_s: f64, pick: CutPick) -> Self {
+    pub fn new(table: CutTable, start_s: f64, step_s: f64, thr: usize, window_s: f64) -> Self {
         Self {
             table,
-            heavy_s,
+            start_s,
+            step_s,
             thr: thr.max(1),
             window_s,
-            pick,
             seen: Mutex::new(HashMap::new()),
             creating: Mutex::new(HashSet::new()),
             epoch: Instant::now(),
         }
     }
 
-    /// For the startup line, e.g. "heavy 1 s, thr 2, window 600 s, pick smallest, 115 kinds"
+    /// For the startup line, e.g. "step rule start 1 s step 1 s, thr 2, window 600 s, 115 kinds"
     pub fn describe(&self) -> String {
         format!(
-            "heavy {} s, thr {}, window {} s, pick {}, {} kinds with cuts",
-            self.heavy_s,
+            "step rule start {} s step {} s, thr {}, window {} s, {} kinds with cuts",
+            self.start_s,
+            self.step_s,
             self.thr,
             self.window_s,
-            self.pick,
             self.table.kinds()
         )
     }
@@ -389,51 +372,31 @@ impl PscPolicy {
             };
         }
 
-        // 2. popularity of every cut (this request included), then pick one to create
-        let counts: Vec<usize> = {
+        // 2. the target cut (step rule), its popularity (this request included), then create it
+        let saves: Vec<f64> = priced.iter().map(|(_, x)| x.save_s).collect();
+        let Some(i) = step_target(&saves, self.start_s, self.step_s) else {
+            return Plan::Plain("not heavy");
+        };
+        let key = &priced[i].0.key;
+        let count = {
             let mut seen = lock(&self.seen);
             if seen.len() >= PRUNE_AT {
                 seen.retain(|_, q| q.back().is_some_and(|t| now_s - t <= self.window_s));
             }
-            priced
-                .iter()
-                .map(|(c, _)| {
-                    let q = seen.entry(c.key.clone()).or_default();
-                    q.push_back(now_s);
-                    while q.front().is_some_and(|t| now_s - t > self.window_s) {
-                        q.pop_front();
-                    }
-                    q.len()
-                })
-                .collect()
+            let q = seen.entry(key.clone()).or_default();
+            q.push_back(now_s);
+            while q.front().is_some_and(|t| now_s - t > self.window_s) {
+                q.pop_front();
+            }
+            q.len()
         };
-        let heavy: Vec<usize> = (0..priced.len())
-            .filter(|&i| priced[i].1.save_s >= self.heavy_s)
-            .collect();
-        if heavy.is_empty() {
-            return Plan::Plain("not heavy");
-        }
-        let popular: Vec<usize> = heavy
-            .into_iter()
-            .filter(|&i| counts[i] >= self.thr)
-            .collect();
-        if popular.is_empty() {
+        if count < self.thr {
             return Plan::Plain("not popular");
         }
         let mut creating = lock(&self.creating);
-        let free = popular
-            .into_iter()
-            .filter(|&i| !cached(&priced[i].0.key) && !creating.contains(&priced[i].0.key));
-        // priced is in k order: the first free one is the smallest
-        let chosen = match self.pick {
-            CutPick::Smallest => free.min_by_key(|&i| priced[i].0.k),
-            CutPick::BiggestSave => {
-                free.max_by(|&a, &b| priced[a].1.save_s.total_cmp(&priced[b].1.save_s))
-            }
-        };
-        let Some(i) = chosen else {
+        if creating.contains(key) {
             return Plan::Plain("creating");
-        };
+        }
         let (cand, costs) = priced[i].clone();
         creating.insert(cand.key.clone());
         drop(creating);
@@ -489,8 +452,8 @@ mod test {
         })
     }
 
-    fn policy(heavy: f64, thr: usize, pick: CutPick) -> PscPolicy {
-        PscPolicy::new(CutTable::from_csv(CSV).unwrap(), heavy, thr, 600.0, pick)
+    fn policy(start: f64, step: f64, thr: usize) -> PscPolicy {
+        PscPolicy::new(CutTable::from_csv(CSV).unwrap(), start, step, thr, 600.0)
     }
 
     fn none(_: &str) -> bool {
@@ -525,7 +488,7 @@ mod test {
 
     #[test]
     fn test_candidates_paths_and_keys() {
-        let p = policy(1.0, 2, CutPick::Smallest);
+        let p = policy(1.0, 1.0, 2);
         let c = p.candidates(&path(20));
         assert_eq!(c.len(), 3);
         assert_eq!(
@@ -561,14 +524,30 @@ mod test {
     }
 
     #[test]
-    fn test_create_after_thr_smallest_heavy() {
-        let p = policy(1.0, 2, CutPick::Smallest);
-        // 1st request: k=2, k=3 heavy but seen once
+    fn test_step_target_rule() {
+        // ideal show (11-10): k1 / k2 cheap bottom skipped, k3 +6.5 s, k4 / k5 +0 -> k3
+        assert_eq!(step_target(&[-0.57, -0.57, 5.89, 5.89, 5.89], 1.0, 1.0), Some(2));
+        // fixture saves 0.5 / 2 / 3: start at k2, k3 gains 1.0 (>= step 1) -> k3; step 1.5 -> k2
+        assert_eq!(step_target(&[0.5, 2.0, 3.0], 1.0, 1.0), Some(2));
+        assert_eq!(step_target(&[0.5, 2.0, 3.0], 1.0, 1.5), Some(1));
+        // start above k2 -> k3; nothing saves the start -> None
+        assert_eq!(step_target(&[0.5, 2.0, 3.0], 2.5, 1.0), Some(2));
+        assert_eq!(step_target(&[0.5, 2.0, 3.0], 4.0, 1.0), None);
+        // a gain just below the step stops; stops at the FIRST small gain even if a later one is big
+        assert_eq!(step_target(&[2.0, 2.99], 1.0, 1.0), Some(0));
+        assert_eq!(step_target(&[1.0, 3.0, 3.5, 6.0], 1.0, 1.0), Some(1));
+        assert_eq!(step_target(&[], 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_create_after_thr_target() {
+        let p = policy(1.0, 1.5, 2); // target k2
+        // 1st request: target seen once
         assert!(matches!(
             p.decide(&path(0), 0.0, none, cost),
             Plan::Plain("not popular")
         ));
-        // 2nd (another viewer, same segment): create the smallest heavy cut k=2, all 3 numbers
+        // 2nd (another viewer, same segment): create the target k=2, all 3 numbers
         match p.decide(&path(0), 5.0, none, cost) {
             Plan::Create { cand, costs, guard } => {
                 assert_eq!(cand.k, 2);
@@ -594,18 +573,14 @@ mod test {
     }
 
     #[test]
-    fn test_pick_biggest_save_and_heavy_filter() {
-        let p = policy(1.0, 1, CutPick::BiggestSave);
+    fn test_step_target_in_decide_and_not_heavy() {
+        // start 1 step 1: k3 (k2 save 2, k3 gains 1.0)
+        let p = policy(1.0, 1.0, 1);
         match p.decide(&path(0), 0.0, none, cost) {
             Plan::Create { cand, costs, .. } => assert_eq!((cand.k, costs.save_s), (3, 3.0)),
             other => panic!("{other:?}"),
         }
-        // heavy 2.5: only k=3; heavy 4: none
-        let p = policy(2.5, 1, CutPick::Smallest);
-        assert!(
-            matches!(p.decide(&path(0), 0.0, none, cost), Plan::Create { cand, .. } if cand.k == 3)
-        );
-        let p = policy(4.0, 1, CutPick::Smallest);
+        let p = policy(4.0, 1.0, 1);
         assert!(matches!(
             p.decide(&path(0), 0.0, none, cost),
             Plan::Plain("not heavy")
@@ -613,28 +588,25 @@ mod test {
     }
 
     #[test]
-    fn test_creating_blocks_same_sub_then_next_cut() {
-        let p = policy(1.0, 1, CutPick::Smallest);
+    fn test_creating_target_is_plain_never_another_cut() {
+        let p = policy(1.0, 1.5, 1); // target k2
         let first = p.decide(&path(0), 0.0, none, cost);
         assert!(matches!(&first, Plan::Create { cand, .. } if cand.k == 2));
-        // pair of k=2 in flight: the next request creates k=3 (the other heavy cut)
-        let second = p.decide(&path(0), 1.0, none, cost);
-        assert!(matches!(&second, Plan::Create { cand, .. } if cand.k == 3));
-        // both in flight: normal request
+        // k=2 in flight: plain, NOT a k=3 duplicate (old 'smallest free' pick did that)
         assert!(matches!(
-            p.decide(&path(0), 2.0, none, cost),
+            p.decide(&path(0), 1.0, none, cost),
             Plan::Plain("creating")
         ));
+        assert_eq!(p.creating(), 1);
         drop(first);
         assert!(
             matches!(p.decide(&path(0), 3.0, none, cost), Plan::Create { cand, .. } if cand.k == 2)
         );
-        drop(second);
     }
 
     #[test]
     fn test_rebuild_from_cached_biggest_save() {
-        let p = policy(1.0, 2, CutPick::Smallest);
+        let p = policy(1.0, 1.0, 2);
         let key = |k: u32| p.candidates(&path(0))[k as usize - 1].key.clone();
         let (k1, k2, k3) = (key(1), key(2), key(3));
         // k=1 cached saves 0.5 (> 0): rebuild even below heavy
@@ -656,7 +628,7 @@ mod test {
 
     #[test]
     fn test_window_expires_counts() {
-        let p = policy(1.0, 2, CutPick::Smallest);
+        let p = policy(1.0, 1.0, 2);
         assert!(matches!(
             p.decide(&path(0), 0.0, none, cost),
             Plan::Plain("not popular")
@@ -674,7 +646,7 @@ mod test {
 
     #[test]
     fn test_no_cut_no_cost() {
-        let p = policy(1.0, 1, CutPick::Smallest);
+        let p = policy(1.0, 1.0, 1);
         assert!(matches!(
             p.decide("/offload/show/x.json/0/10/a", 0.0, none, cost),
             Plan::Plain("no cut")
@@ -694,10 +666,6 @@ mod test {
         assert!(
             matches!(p.decide(&path(0), 0.0, none, only3), Plan::Create { cand, .. } if cand.k == 3)
         );
-        // CutPick parse / display
-        assert_eq!("save".parse::<CutPick>(), Ok(CutPick::BiggestSave));
-        assert!("big".parse::<CutPick>().is_err());
-        assert_eq!(CutPick::Smallest.to_string(), "smallest");
     }
 
     /// Real data: psc_cuts.csv + the exported cost model on the paths of one replay sequence
@@ -722,7 +690,7 @@ mod test {
             "ref",
             Config::new(Decode::Gpu, Render::Gpu, Encode::Cpu),
         );
-        let p = PscPolicy::new(table, 0.5, 1, 600.0, CutPick::Smallest);
+        let p = PscPolicy::new(table, 0.5, 1.0, 1, 600.0);
         let paths: Vec<&str> = seq
             .lines()
             .skip(1)

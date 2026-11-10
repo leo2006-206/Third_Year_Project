@@ -37,12 +37,15 @@ OBM_PREFETCH_HOLD_S=30
 # rebuilt from it ('<k>+<n>', sub pushed to the site). HEAVY_S = minimum save (s per reuse) for a cut to be
 # created; runs try 0.5 / 1 / 2 (override per run in the shell, the shell wins). The main server itself has no
 # built-in default: started without this file and with PSC on, it refuses to start until HEAVY is given.
-# THR = requests for the cut in WINDOW s before it is created; PICK smallest | save; POLICY lru | lfu.
+# THR = requests for the cut in WINDOW s before it is created; POLICY lru | lfu.
+# Which cut (step rule, D108, 11-10): target = the first cut saving >= HEAVY_S, then the next cut while it saves
+# >= STEP_S MORE than the current one. Label PSC<heavy><step>, e.g. PSC11 = start 1 s, step 1 s.
+# (OBM_PSC_PICK smallest | save was REMOVED 11-10: the main server refuses to start if it is set.)
 OBM_PSC_MIB=0
 OBM_PSC_HEAVY_S=1
+OBM_PSC_STEP_S=1
 OBM_PSC_THR=2
 OBM_PSC_WINDOW_S=600
-OBM_PSC_PICK=smallest
 OBM_PSC_POLICY=lfu
 
 # ---- Asset cache (on every offload site, per site): cap in MiB, 0 = off; policy lru | lfu
