@@ -97,7 +97,7 @@ def hit_entries(s, kind):
                               if c.startswith("psc_plain_") and r[c] > 0)
             txt = (f"{short(bar)}: rebuild {r['psc_rebuild']:.0f} / {r['psc_elig']:.0f} eligible = "
                    f"{100 * r['psc_hit']:.0f}% hit (failed {np.nan_to_num(r.get('psc_rebuild_failed', 0)):.0f}); create "
-                   f"{r['psc_create']:.0f} (stored {r['psc_stored']:.0f}, {r['psc_used_mb']:.0f} MB); plain: {plain}"
+                   f"{r['psc_create']:.0f} (stored {r['psc_stored']:.0f}, {r['psc_used_mb']:.0f} MiB); plain: {plain}"
                    f"\n      site service vs none same kind: rebuild {r['psc_rebuild_svc']:.2f} vs "
                    f"{r['psc_rebuild_full']:.2f} s, pair create {r['psc_create_svc']:.2f} vs "
                    f"{r['psc_create_full']:.2f} s -> net {r['psc_net_s']:+.0f} site s per run")
@@ -306,5 +306,7 @@ def main(labels, feature_name, prefix, doc, names=None):
     d = args.run_dir.resolve()
     title = d.name if d.parent.name == "stat" else f"{d.parent.name}_{d.name}"
     print_table(s, title, prefix)
+    if "psc_ideal" in d.parts:  # ideal-world fake show (D95 / D107): title must say so (11-10)
+        title += " - IDEAL-WORLD (FAKE) SHOW, not realistic"
     plot(s, title, args.out or Path(__file__).parent / f"{prefix}_{title}.png", feature_name, prefix,
          names or {})

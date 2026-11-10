@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "stat"))
 from feature_detail_plot import PARTS, run_metrics  # noqa: E402
 from latency_plot import FEATURE_FILE, FEATURE_STYLE  # noqa: E402
 
-OUT = ROOT / "stat" / "figs" / "features"
+OUT = ROOT / "temp" / "figs" / "features"  # (11-10 fix: was stat/figs after the 11-09 move)
 SEEDS, SEQS = (2037, 2042), ("a0.5_c1", "a0.5_c2", "a1.2_c1", "a1.2_c2")
 ERAS = {"old": "stat/pre-sitefix/seed{s}", "fixed": "stat/sitefix/seed{s}"}
 STATS = ["mean", "p50", "p90", "p99"]
@@ -45,7 +45,7 @@ ORDER = [
     for f in ["Slru", "Slfu", "B6lru", "B8lru", "Alru", "Alfu", "C", "P", "SlruP"]
 ] + [
     ("fixed", f)
-    for f in ["B8lfu", "PSC1small", "PSC0.5small", "PSC0.5save", "SlfuAlfu", "CP"]
+    for f in ["B8lfu", "PSC11", "SlfuAlfu", "CP"]
 ]
 FIXED_ORDER = [
     ("fixed", f)
@@ -59,9 +59,7 @@ FIXED_ORDER = [
         "Alfu",
         "C",
         "P",
-        "PSC1small",
-        "PSC0.5small",
-        "PSC0.5save",
+        "PSC11",
         "SlfuAlfu",
         "CP",
     ]
@@ -571,7 +569,7 @@ def main():
     if args.era == "fixed":
         OUT = OUT.parent / "features_fixed"
         ERAS = {"fixed": ERAS["fixed"]}
-        ORDER, SEP = FIXED_ORDER, [4.5, 6.5, 8.5, 11.5]
+        ORDER, SEP = FIXED_ORDER, [4.5, 6.5, 8.5, 9.5]
         NOISE_SRC = "fixed-site none_1 / none_2"
         STAR = "all runs FIXED site; "
         FOOT_RATIO = (

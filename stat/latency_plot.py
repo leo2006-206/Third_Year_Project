@@ -76,15 +76,19 @@ FEATURE_STYLE = {
     "C": ("#b0306a", False),
     "P": ("#e27fa9", False),
     "SlruP": ("#8e5a8a", False),  # pair (old site)
-    "PSC1small": ("#0f6b6b", False),  # partial segment cache: teal family (11-08)
-    "PSC0.5small": ("#3a9e9e", False),
-    "PSC0.5save": ("#86cccc", False),
+    "PSC11": ("#0f6b6b", False),  # partial segment cache, step rule start 1 s step 1 s (D108, 11-10)
+    "PSC1small": ("#5fb3b3", False),  # old-rule PSC runs (stat/sitefix_oldpsc/, D109): lighter teal
+    "PSC0.5small": ("#86cccc", False),
+    "PSC0.5save": ("#b5e0e0", False),
     "SlfuAlfu": ("#5a3a7a", False),  # pairs (fixed site, 11-08)
     "CP": ("#7a1f4c", False),
+    "AlfuPSC11": ("#0a3f3f", False),  # multi-feature (11-10): ideal PSC show, P under low load
+    "SlfuAlfuP": ("#c0569a", False),
+    "SlfuAlfuCP": ("#4a1430", False),
 }
 # Per-sequence feature plots show SINGLE-feature runs only (user 11-09); pair / multi-feature runs
 # (two features on at once) are analysed separately (stat/feature_plot/feature_summary.py).
-PAIRS = ("SlruP", "SlfuAlfu", "CP")
+PAIRS = ("SlruP", "SlfuAlfu", "CP", "AlfuPSC11", "SlfuAlfuP", "SlfuAlfuCP")
 SINGLES = tuple(f for f in FEATURE_STYLE if f not in PAIRS)
 
 
