@@ -4,6 +4,7 @@
 Usage: python3 stat/feature_plot/feature_summary.py [--rescan] [--era fixed]
 --era fixed (11-09): FIXED site only (every single now rerun there: batch_singles), noise = fixed none_1 vs none_2,
 pair interaction same-era (exact), x separators = families; output temp/figs/features_fixed/.
+--era fixed --singles (11-10): single-feature runs only (no pairs / interaction) -> stat/sitefix/feature_plot/summary/.
 Data: OLD site stat/pre-sitefix/seed{2037,2042}/run_a*_c*/mct_<label>_<N>.csv (baseline mct_none_1 + _2),
       FIXED site stat/sitefix/seed{2037,2042}/run_a*_c*/ (baseline mct_none_1). 8 sequences per era.
 Every feature is compared ONLY with the none of its own era and sequence (ratio = feature / none;
@@ -564,7 +565,15 @@ def main():
         help="re-read every run (else use runs.csv if present)",
     )
     ap.add_argument("--era", choices=["both", "fixed"], default="both")
+    ap.add_argument(
+        "--singles",
+        action="store_true",
+        help="(11-10) with --era fixed: single-feature runs only (no pairs, no interaction table) "
+        "-> stat/sitefix/feature_plot/summary/",
+    )
     args = ap.parse_args()
+    if args.singles and args.era != "fixed":
+        ap.error("--singles needs --era fixed")
     global OUT, ERAS, ORDER, SEP, NOISE_SRC, FOOT_RATIO, STAR
     if args.era == "fixed":
         OUT = OUT.parent / "features_fixed"
@@ -577,6 +586,13 @@ def main():
             "dotted lines = families (segment | asset | in-flight | PSC | pairs); seeds 2037 + 2042 "
             "(2042 dots right of 2037), status 200 only."
         )
+        if args.singles:
+            OUT = ROOT / "stat" / "sitefix" / "feature_plot" / "summary"
+            ORDER = [(e, f) for e, f in FIXED_ORDER if f not in PAIRS]
+            SEP = [4.5, 6.5, 8.5]
+            FOOT_RATIO = FOOT_RATIO.replace(" | pairs", "").replace(
+                "; seeds", "; single-feature runs only (pairs analysed separately); seeds"
+            )
     OUT.mkdir(parents=True, exist_ok=True)
     cache = OUT / "runs.csv"
     runs = scan() if args.rescan or not cache.exists() else pd.read_csv(cache)
@@ -593,7 +609,8 @@ def main():
     plot_wins(r, noise)
     plot_where(r)
     plot_load(r)
-    interaction(r, noise)
+    if not args.singles:
+        interaction(r, noise)
     r.to_csv(OUT / "ratios.csv", index=False)
 
 
