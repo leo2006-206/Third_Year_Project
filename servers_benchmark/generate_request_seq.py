@@ -43,7 +43,8 @@ changes which shows/combinations are drawn.
 Usage:
   servers_benchmark/generate_request_seq.py                                   # the current set (seed 2037)
   servers_benchmark/generate_request_seq.py --seed 2042 --out-dir servers_benchmark/sequences/seed2042
-A seed other than the default needs --out-dir, so the current set in sequences/ is never overwritten.
+  servers_benchmark/generate_request_seq.py --seed 2042 --rho 0.6 --out-dir servers_benchmark/sequences/seed2042_rho0.6
+A seed or rho other than the default (2037, 0.8) needs --out-dir, so the current set in sequences/ is never overwritten.
 
 Outputs (servers_benchmark/sequences/, or --out-dir):
   seq_a<alpha>_viewers.csv    every viewer's path (user_id, step, kind, segment), no times
@@ -462,7 +463,7 @@ def print_summary(
     print("show share: " + ", ".join(f"{s} {v:.2f}" for s, v in shows.items()))
 
 
-def main(out_dir: Path | None = None, seed: int = 2037):
+def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8):
     # =========================================================================
     # Configuration Variables (Edit directly here)
     # =========================================================================
@@ -485,7 +486,8 @@ def main(out_dir: Path | None = None, seed: int = 2037):
     # 2. Replay window and target load
     duration_s = 600
     pre_roll_s = 600  # viewers start this long before t=0, so the window opens at steady load
-    rho = 0.8  # offered load as a fraction of cluster capacity (window's own mix)
+    # rho (argument, default 0.8 = every set so far): offered load as a fraction of cluster capacity
+    # (window's own mix); a Cluster's own rho overrides it
     # Representative window: with only ~35 viewers in the window its show mix can be far from the
     # model (set 1: alpha 0.5 forecast 12% vs 22% expected). Viewer populations are redrawn (new
     # content + decision streams, same arrival gaps) until, for every cluster, each show's share
@@ -662,7 +664,12 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="OBM request sequence generator (viewer model)")
     ap.add_argument("--seed", type=int, default=2037, help="random seed (default 2037, the current set)")
     ap.add_argument("--out-dir", type=Path, help="output folder (default servers_benchmark/sequences/)")
+    ap.add_argument("--rho", type=float, default=0.8, help="offered load / cluster capacity (default 0.8, the current sets)")
     args = ap.parse_args()
     if args.seed != 2037 and args.out_dir is None:
         ap.error("a seed other than 2037 needs --out-dir (keeps the current set in sequences/)")
-    main(args.out_dir, args.seed)
+    if args.rho != 0.8 and args.out_dir is None:
+        ap.error("a rho other than 0.8 needs --out-dir (keeps the current set in sequences/)")
+    if not 0 < args.rho < 1:
+        ap.error("--rho must be in (0, 1)")
+    main(args.out_dir, args.seed, args.rho)
