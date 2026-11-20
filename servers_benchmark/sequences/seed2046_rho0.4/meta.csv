@@ -1,0 +1,5 @@
+alpha,cluster,rho,real_rho,capacity_rps,lambda_req_rps,lambda_viewers_rps,mean_segments_per_viewer,n_in_window,viewers_in_window,attempt,show_share_dev,first_half,note
+0.5,case1,0.4,0.399,0.6458,0.2600,0.02700,8.207,156,20,204,0.026,0.31,
+0.5,case2,0.4,0.401,0.6060,0.2483,0.02577,8.207,149,19,204,0.019,0.36,
+1.2,case1,0.4,0.400,0.6259,0.2433,0.02571,8.248,146,17,169,0.020,0.25,
+1.2,case2,0.4,0.398,0.5893,0.2283,0.02525,8.248,137,18,169,0.021,0.23,

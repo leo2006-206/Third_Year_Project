@@ -44,7 +44,8 @@ Usage:
   servers_benchmark/generate_request_seq.py                                   # the current set (seed 2037)
   servers_benchmark/generate_request_seq.py --seed 2042 --out-dir servers_benchmark/sequences/seed2042
   servers_benchmark/generate_request_seq.py --seed 2042 --rho 0.6 --out-dir servers_benchmark/sequences/seed2042_rho0.6
-A seed or rho other than the default (2037, 0.8) needs --out-dir, so the current set in sequences/ is never overwritten.
+  servers_benchmark/generate_request_seq.py --duration 3600 --out-dir servers_benchmark/sequences/long3600   # 1 h window (D125)
+A seed, rho or duration other than the default (2037, 0.8, 600 s) needs --out-dir, so the current set in sequences/ is never overwritten.
 
 Outputs (servers_benchmark/sequences/, or --out-dir):
   seq_a<alpha>_viewers.csv    every viewer's path (user_id, step, kind, segment), no times
@@ -463,7 +464,7 @@ def print_summary(
     print("show share: " + ", ".join(f"{s} {v:.2f}" for s, v in shows.items()))
 
 
-def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8):
+def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8, duration_s: float = 600):
     # =========================================================================
     # Configuration Variables (Edit directly here)
     # =========================================================================
@@ -484,7 +485,7 @@ def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8):
     # seed: default 2037, picked from 2000-2047: all 4 sequences share one two-wave shape (min corr 0.78)
 
     # 2. Replay window and target load
-    duration_s = 600
+    # duration_s (argument, default 600 = every set so far): replay window length; 3600 = long runs (D125)
     pre_roll_s = 600  # viewers start this long before t=0, so the window opens at steady load
     # rho (argument, default 0.8 = every set so far): offered load as a fraction of cluster capacity
     # (window's own mix); a Cluster's own rho overrides it
@@ -665,6 +666,7 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=2037, help="random seed (default 2037, the current set)")
     ap.add_argument("--out-dir", type=Path, help="output folder (default servers_benchmark/sequences/)")
     ap.add_argument("--rho", type=float, default=0.8, help="offered load / cluster capacity (default 0.8, the current sets)")
+    ap.add_argument("--duration", type=float, default=600, help="replay window in s (default 600, the current sets)")
     args = ap.parse_args()
     if args.seed != 2037 and args.out_dir is None:
         ap.error("a seed other than 2037 needs --out-dir (keeps the current set in sequences/)")
@@ -672,4 +674,9 @@ if __name__ == "__main__":
         ap.error("a rho other than 0.8 needs --out-dir (keeps the current set in sequences/)")
     if not 0 < args.rho < 1:
         ap.error("--rho must be in (0, 1)")
-    main(args.out_dir, args.seed, args.rho)
+    if args.duration != 600 and args.out_dir is None:
+        ap.error("a duration other than 600 needs --out-dir (keeps the current set in sequences/)")
+    if args.duration <= 0:
+        ap.error("--duration must be > 0")
+    dur = int(args.duration) if args.duration.is_integer() else args.duration  # 600 stays int: same output as before
+    main(args.out_dir, args.seed, args.rho, dur)
