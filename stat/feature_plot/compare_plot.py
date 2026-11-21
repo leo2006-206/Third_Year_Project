@@ -17,7 +17,7 @@ Output (default temp/figs/<name>/):
                     central wait / work / asset + net / follower wait, total above, black line = queue per
                     site render (q_render, feature_detail_plot).
 stdout: per-sequence table (mean p50 p90 p99, ratio, parts, q_render, prefetch read %), geomean table,
-parts table (CLI rule, kb/plot.md).
+parts table (CLI rule, kb/project/plot.md).
 """
 import argparse
 import textwrap

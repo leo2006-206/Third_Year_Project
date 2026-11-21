@@ -33,7 +33,7 @@ Source: temp/psc_ideal/layer_cost.py -> temp/psc_ideal/out/layer_cost{_run1,}.{c
 - The two badge layers are below the run noise (earlier test: forecast default 6.9 s vs forecast_psc 7.6 s -> ~+0.35 s per badge);
   big vs small badge cannot be told apart. The model also prices them at 0 (full-frame anim_img, size invisible).
 - PSC on this show (temp/psc_ideal/ideal_test.py, seg 0 median): direct 7.6 s, pair +1.8 s, rebuild from the cached k = 4 sub 2.2 s
-  -> saves ~5.1 s per reuse (details kb/partial_segment.md 21).
+  -> saves ~5.1 s per reuse (details kb/project/partial_segment/ section 21).
 
 ## Play it
 ```

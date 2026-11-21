@@ -5,7 +5,7 @@ The main server has no JSON parser, so the show specs' layer graphs are flattene
 Root rule = features.rendered_layers / Dana createOffloadNode: a source adds a root, a children-1 transform joins the last
 root, a children-0 transform merges all roots before it. Prefix tokens are matched BY POSITION (forest720 has three
 'video_alpha' layers): walk the prefix layers in spec order, each takes the next unused request token with its name.
-Valid cut: 1 <= k < min(n, roots) (k >= roots or n > roots makes Dana hang, kb/partial_segment.md 16).
+Valid cut: 1 <= k < min(n, roots) (k >= roots or n > roots makes Dana hang, kb/project/partial_segment/ section 16).
 
 Output stat_predict/psc_cuts.csv, one row per (kind, k):
   rest        path after t_end, as in request_kind.txt (raw '|'), e.g. 1280/720/race/landscape/4/race|race/...

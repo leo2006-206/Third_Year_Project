@@ -126,3 +126,86 @@ title = {Gateway API Inference Extension},
 howpublished = {\url{https://gateway-api-inference-extension.sigs.k8s.io/}},
 note = {Accessed 2026-11-01}
 }"
+
+## Simulation (part 2): time-source models + validation (added 2026-11-14)
+
+validation framework: conceptual model validity, verification, operational validity (sim output vs real system output, graphical comparison), data validity; recommended procedure. Use for "how we validate the simulator against the 2-laptop runs" [details from memory: check]
+
+"@article{sargent2013vv,
+author = {Sargent, Robert G.},
+year = {2013},
+title = {Verification and validation of simulation models},
+journal = {Journal of Simulation},
+volume = {7},
+number = {1},
+pages = {12--24},
+doi = {10.1057/jos.2012.20}
+}"
+
+input modelling: collecting data from the real system is a pivotal first step; fit a distribution, or use an empirical one when no candidate fits (our per-kind x site measured times) [details from memory: check pages]
+
+"@inproceedings{leemis2001input,
+author = {Leemis, Lawrence M.},
+year = {2001},
+title = {Input Modeling Techniques for Discrete-Event Simulations},
+booktitle = {Proceedings of the 2001 Winter Simulation Conference},
+url = {https://www.informs-sim.org/wsc01papers/009.PDF}
+}"
+
+textbook reference for DES, input modelling, output analysis, validation (replications, confidence intervals) [details from memory: check edition]
+
+"@book{law2015simulation,
+author = {Law, Averill M.},
+year = {2015},
+title = {Simulation Modeling and Analysis},
+edition = {5th},
+publisher = {McGraw-Hill}
+}"
+
+profile-then-regress time source: profile operators on real hardware once, predict unprofiled sizes with a regression model (random forest), then large-scale event simulation; under 9% latency error. Same idea as our cost model (stat_predict) + residual noise as the sim's work-time source [author list from memory: check]
+
+"@inproceedings{agrawal2024vidur,
+author = {Agrawal, Amey and Kedia, Nitin and Mohan, Jayashree and Panwar, Ashish and Kwatra, Nipun and Gulavani, Bhargav S. and Ramjee, Ramachandran and Tumanov, Alexey},
+year = {2024},
+title = {Vidur: A Large-Scale Simulation Framework For LLM Inference},
+booktitle = {Proceedings of Machine Learning and Systems (MLSys)},
+url = {https://arxiv.org/abs/2405.05465}
+}"
+
+event-driven queueing simulator of microservices with a central scheduler, validated against a real cluster: reproduces the load-latency curve incl. the saturation point, mean / tail latency within ~0.2-2.3 ms. Model for our validation: compare across load (rho), not one point
+
+"@inproceedings{zhang2019uqsim,
+author = {Zhang, Yanqi and Gan, Yu and Delimitrou, Christina},
+year = {2019},
+title = {$\mu$qSim: Enabling Accurate and Scalable Simulation for Interactive Microservices},
+booktitle = {IEEE International Symposium on Performance Analysis of Systems and Software (ISPASS)},
+url = {https://arxiv.org/abs/1911.02122}
+}"
+
+data-center sim driven by empirical inter-arrival + service-time distributions (queueing theory + stochastic modelling), servers simulated in minutes; limits: single tier, no network [pages / doi not checked]
+
+"@inproceedings{meisner2012bighouse,
+author = {Meisner, David and Wu, Junjie and Wenisch, Thomas F.},
+year = {2012},
+title = {BigHouse: A Simulation Infrastructure for Data Center Systems},
+booktitle = {IEEE International Symposium on Performance Analysis of Systems and Software (ISPASS)}
+}"
+
+distributed-platform simulator; checking a simulator's accuracy is painstaking and published validations cover only a few scenarios (supports: validate on held-out seqs + mechanism counters, not one case) [details from memory: check]
+
+"@article{casanova2014simgrid,
+author = {Casanova, Henri and Giersch, Arnaud and Legrand, Arnaud and Quinson, Martin and Suter, Fr{\'e}d{\'e}ric},
+year = {2014},
+title = {Versatile, scalable, and accurate simulation of distributed applications and platforms},
+journal = {Journal of Parallel and Distributed Computing},
+volume = {74},
+number = {10},
+pages = {2899--2917},
+doi = {10.1016/j.jpdc.2014.06.008}
+}"
+
+small physical cluster (Raspberry Pi) used as a 'sanity check' cross-validation of CloudSim (benchmark run 30x vs simulated times as nodes grow) = calibrate small, then scale; same plan as ours [authors / venue not checked: read before citing]
+- https://core.ac.uk/download/82953053.pdf
+
+service demand in data centers needs at least a 2-D description (one service-time number is not enough) -> supports per-stage (asset / work / net) time sources [not read: check before citing]
+- https://iris.unive.it/retrieve/6d2f7353-bdae-49f5-aa4f-f8a1f6a592c9/The_Impact_of_Service_Demand_Variability_on_Data_Center_Performance.pdf
