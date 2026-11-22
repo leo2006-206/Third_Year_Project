@@ -69,6 +69,19 @@ cmp_named psc psc_on_SlfuAlfu stat/sitefix SlfuAlfu "PSC on top of SlfuAlfu: doe
   "SlfuAlfuPSC11 = 2 runs per seq (mean); S catches the repeats first -> few PSC creates / rebuilds." SlfuAlfuPSC11
 multi psc stat/sitefix --hits --extra Slfu C PSC11 PSC0.5-0.5 SlfuAlfu SlfuAlfuPSC11
 
+# Ideal PSC show (FAKE, seed 2037 only, all 4 seqs; D107 + D137 SlfuAlfuPSC11 / Alfu 11-22)
+mkdir -p $M/Ideal_PSC/logs
+python3 $FP/compare_plot.py --root stat/psc_ideal --seeds 2037 --base none --fake --name Ideal_PSC \
+  --labels Slfu Alfu PSC11 AlfuPSC11 SlfuAlfu SlfuAlfuPSC11 \
+  --title "Ideal-world PSC show: features vs mct none (below 1 = faster)" \
+  --where-title "Where the time goes on the ideal PSC show (mean of 4 seqs)" \
+  --foot "Seed 2037 only, show-only seqs (temp/psc_ideal/gen_seq.py); SlfuAlfuPSC11 + Alfu added 11-22 (D137)." \
+  --out $M/Ideal_PSC > $M/Ideal_PSC/stdout.txt
+for q in a0.5_c1 a0.5_c2 a1.2_c1 a1.2_c2; do
+  python3 $FP/multi_plot.py stat/psc_ideal/seed2037/run_$q --hits --extra Slfu Alfu PSC11 AlfuPSC11 SlfuAlfu SlfuAlfuPSC11 \
+    --out $M/Ideal_PSC/multi_seed2037_run_$q.png > $M/Ideal_PSC/logs/multi_seed2037_run_$q.txt
+done
+
 # policy x features (study_plot only: compare_plot / multi_plot are mct-only)
 python3 $FP/study_plot.py policy --out $M/policy_feature > $M/policy_feature/stdout_policy.txt
 
