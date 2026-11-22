@@ -480,8 +480,10 @@ def mode_highload(out):
 
 
 # ---------------------------------------------------------------- 1 h long runs (D125 / D127)
-LONG_DIR = "stat/long3600/seed2037/run_a1.2_c1"
-LONG_RUNS = (("mct", "none"), ("throttled2", "none"), ("mct", "SlfuAlfu"), ("mct", "SlfuAlfuCP"), ("mct", "SlfuAlfuPSC11"))
+LONG_ROOT = "stat/long3600/seed2037"
+LONG_CASES = {"c1": "c1 = heterogeneous sites, 1773 requests", "c2": "c2 = similar sites, 1676 requests"}
+LONG_RUNS = (("mct", "none"), ("throttled2", "none"), ("mct", "SlfuAlfu"), ("mct", "SlfuAlfuC"), ("mct", "SlfuAlfuP"),
+             ("mct", "SlfuAlfuCP"), ("mct", "SlfuAlfuPSC11"))  # c1 C / P added 11-22 (D138), c2 all 11-22
 LONG_BIN_S = 300
 
 
@@ -494,6 +496,12 @@ def long_colour(pol, fs):
 
 
 def mode_long(out):
+    for case in LONG_CASES:  # one set of figures per site case (11-22: c2 long runs, D138)
+        mode_long_case(out, case)
+
+
+def mode_long_case(out, case):
+    LONG_DIR = f"{LONG_ROOT}/run_a1.2_{case}"
     runs = {}
     for pol, fs in LONG_RUNS:
         d = pd.read_csv(ROOT / LONG_DIR / f"{pol}_{fs}_1.csv")
@@ -543,39 +551,40 @@ def mode_long(out):
     axes[1].yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0, decimals=0))
     axes[1].set_xlabel("time since start (min)", fontsize=12, color=INK)
     axes[1].set_xticks(range(0, 61, 5))
-    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncol=5, frameon=False, fontsize=13,
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncol=7, frameon=False, fontsize=12,
                bbox_to_anchor=(0.5, 0.94))
-    foot = ("One ~3600 s sequence (seed 2037, c1 = heterogeneous sites, a1.2, rho 0.8; 1773 requests), 1 run per line, "
+    foot = (f"One ~3600 s sequence (seed 2037, {LONG_CASES[case]}, a1.2, rho 0.8), 1 run per line, "
             "fixed site, status 200 only; window = by send time. Long runs are the simulator's baseline (D125 / D127), not "
             "a main experiment: 1 seq, 1 run -> no noise estimate. stat/long3600; study_plot.py long")
-    finish(fig, "1 h runs over time: does the system settle after the 10-min point?", foot,
-           out / "long_run_time.png", top=0.87, bottom=0.1, left=0.07, right=0.98, hspace=0.12)
+    finish(fig, f"1 h runs over time ({case}): does the system settle after the 10-min point?", foot,
+           out / f"long_run_time_{case}.png", top=0.87, bottom=0.1, left=0.07, right=0.98, hspace=0.12)
     # figure 2: whole-run statistics, linear bars
     fig, ax = plt.subplots(figsize=(16, 7.2), facecolor=SURF)
     stats = (("mean", None), ("p50", .5), ("p90", .9), ("p99", .99))
-    w = 0.16
+    w = 0.8 / len(runs)
     for k, ((pol, fs), d) in enumerate(runs.items()):
         for i, (nm, q) in enumerate(stats):
             v = d.lat.mean() if q is None else d.lat.quantile(q)
-            x = i + (k - 2) * w
+            x = i + (k - (len(runs) - 1) / 2) * w
             ax.bar(x, v, w * 0.9, color=long_colour(pol, fs), hatch="//" if pol != "mct" else None, edgecolor=SURF,
                    zorder=2, label=long_name(pol, fs) if i == 0 else None)
-            ax.text(x, v + 1.5, f"{v:.1f}", ha="center", va="bottom", fontsize=10, color=INK, fontweight="bold")
+            ax.text(x, v + 1.5, f"{v:.1f}" if v < 100 else f"{v:.0f}", ha="center", va="bottom", fontsize=8.5, color=INK,
+                    fontweight="bold")
     style_ax(ax, None, "latency (s)")
     ax.set_xticks(range(len(stats)), [nm for nm, _ in stats], fontsize=13)
-    fig.legend(loc="upper center", ncol=5, frameon=False, fontsize=13, bbox_to_anchor=(0.5, 0.9))
-    finish(fig, "1 h runs: whole-run latency per set", foot, out / "long_run_stats.png", top=0.8, bottom=0.16,
+    fig.legend(loc="upper center", ncol=7, frameon=False, fontsize=12, bbox_to_anchor=(0.5, 0.9))
+    finish(fig, f"1 h runs ({case}): whole-run latency per set", foot, out / f"long_run_stats_{case}.png", top=0.8, bottom=0.16,
            left=0.06, right=0.99)
     # figure 3 (user 11-21): 10-min runs vs 60-min runs
     views = (("10-min run (own 600 s seq, same seed / case / alpha)", "#b5b4ad", None),
              ("1 h run: first 10 min", "#7d7c76", None), ("1 h run: whole 60 min", INK, None))
     vals = {}
     for (pol, fs), d in runs.items():
-        short_run = cell("stat/sitefix", 2037, "a1.2_c1", pol, fs)
+        short_run = cell("stat/sitefix", 2037, f"a1.2_{case}", pol, fs)
         first = d[d["t"] < 600]["lat"]
         vals[(pol, fs)] = [(short_run["mean"], short_run["p99"], short_run["runs"]),
                            (first.mean(), first.quantile(.99), 1), (d.lat.mean(), d.lat.quantile(.99), 1)]
-    print("== 10 min vs 60 min (s): 10-min run (stat/sitefix seed 2037 a1.2 c1, mean of its runs) | 1 h first 600 s | 1 h whole; "
+    print(f"== 10 min vs 60 min ({case}, s): 10-min run (stat/sitefix seed 2037 a1.2 {case}, mean of its runs) | 1 h first 600 s | 1 h whole; "
           "x none = mean / mct none of the same view")
     print(f"{'run':16}" + "".join(f"{v:>30}" for v in ("10-min run mean p99 x", "1h first10 mean p99 x", "1h whole mean p99 x")))
     nref = vals[("mct", "none")]
@@ -602,11 +611,11 @@ def mode_long(out):
         if idx is None:
             ax.axhline(1, color=INK, lw=1, ls="--", zorder=1)
     fig.legend(loc="upper center", ncol=3, frameon=False, fontsize=13, bbox_to_anchor=(0.5, 0.905))
-    finish(fig, "10-min runs vs 60-min runs: the short runs understate how bad 'none' gets",
-           "10-min run = stat/sitefix seed 2037 a1.2 c1 (600 s seq; mean of its runs: none 2, SlfuAlfu 2, SlfuAlfuPSC11 2, others 1). "
+    finish(fig, f"10-min runs vs 60-min runs ({case}): the short runs understate how bad 'none' gets",
+           f"10-min run = stat/sitefix seed 2037 a1.2 {case} (600 s seq; mean of its runs: none / SlfuAlfu / SlfuAlfuC / SlfuAlfuPSC11 2, others 1). "
            "1 h run = stat/long3600 (3600 s seq, same seed / case / alpha but a different request stream), 1 run each; "
            "'first 10 min' = its requests sent before 600 s. status 200 only. study_plot.py long",
-           out / "long_run_10_vs_60.png", top=0.8, bottom=0.2, left=0.05, right=0.99, wspace=0.16)
+           out / f"long_run_10_vs_60_{case}.png", top=0.8, bottom=0.2, left=0.05, right=0.99, wspace=0.16)
 
 
 def main():

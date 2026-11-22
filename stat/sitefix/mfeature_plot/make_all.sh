@@ -97,8 +97,10 @@ python3 $FP/study_plot.py highload --out $M/high_load > $M/high_load/stdout_high
 mkdir -p $M/long_run
 python3 $FP/study_plot.py long --out $M/long_run > $M/long_run/stdout_long.txt
 mkdir -p $M/long_run/logs
-python3 $FP/multi_plot.py stat/long3600/seed2037/run_a1.2_c1 --hits --extra SlfuAlfu SlfuAlfuCP SlfuAlfuPSC11 \
-  --out $M/long_run/multi_seed2037_run_a1.2_c1.png > $M/long_run/logs/multi_seed2037_run_a1.2_c1.txt
-python3 servers_benchmark/sequences/plot_seq.py servers_benchmark/sequences/long3600/seq_a1.2_case1.csv --duration 3600 --bin 30 \
-  --out-dir $M/long_run > $M/long_run/stdout_seq.txt
+for c in c1 c2; do  # c2 + c1 SlfuAlfuC / SlfuAlfuP added 11-22 (D138)
+  python3 $FP/multi_plot.py stat/long3600/seed2037/run_a1.2_$c --hits --extra SlfuAlfu SlfuAlfuC SlfuAlfuP SlfuAlfuCP SlfuAlfuPSC11 \
+    --out $M/long_run/multi_seed2037_run_a1.2_$c.png > $M/long_run/logs/multi_seed2037_run_a1.2_$c.txt
+done
+python3 servers_benchmark/sequences/plot_seq.py servers_benchmark/sequences/long3600/seq_a1.2_case1.csv \
+  servers_benchmark/sequences/long3600/seq_a1.2_case2.csv --duration 3600 --bin 30 --out-dir $M/long_run > $M/long_run/stdout_seq.txt
 echo "done -> $M"
