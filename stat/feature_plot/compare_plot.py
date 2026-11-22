@@ -52,6 +52,8 @@ def scan(root, seeds, labels):
             d = ROOT / root / f"seed{s}" / f"run_{q}"
             for lab in labels:
                 for csv in sorted(d.glob(f"mct_{lab}_[0-9]*.csv")):
+                    if not csv.stem.rsplit("_", 1)[1].isdigit():  # bad run renamed *_e (batch_run.md), skip (11-21)
+                        continue
                     df = pd.read_csv(csv)
                     lat = df.loc[df["status"] == 200, "latency_ms"].to_numpy() / 1000
                     met = run_metrics(csv)

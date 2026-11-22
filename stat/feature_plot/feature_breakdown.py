@@ -75,13 +75,30 @@ def extra(s, base, kind):
     return out
 
 
+MULTI_HITS = False  # multi_plot --hits (11-21, user: memory + psc groups): one combined hit entry per bar
+
+
+def multi_hit_entry(bar, r):
+    """[Honest] Combined hit text of one multi-feature bar: segment / bin cache (requests), asset cache (files, all
+    sites), PSC (rebuild / eligible); only the parts that are on in that run."""
+    parts = []
+    if not np.isnan(r["seg_req"]):
+        parts.append(f"seg {100 * r['seg_req']:.0f}% ({r['n_hit']:.0f}/{r['n']:.0f} req)")
+    if not np.isnan(r["asset_file"]):
+        parts.append(f"asset {100 * r['asset_file']:.0f}% of files")
+    if "psc_elig" in r.index and not np.isnan(r["psc_elig"]):
+        parts.append(f"PSC {100 * r['psc_hit']:.0f}% ({r['psc_rebuild']:.0f}/{r['psc_elig']:.0f} rebuilt, "
+                     f"{r['psc_create']:.0f} created)")
+    return f"{short(bar)}: " + ("; ".join(parts) if parts else "no cache")
+
+
 def hit_entries(s, kind):
     """[Honest] Per feature bar: (bar, 'bar: (hit H / miss M req) = X% hit (Y% of bytes)').
     hit ratio = hit / (hit + miss); kind 'segment': requests (B: + hits per bin), 'asset': files,
     all sites summed."""
     out = []
-    if kind.startswith("multi"):  # multi-feature overview (11-10): no per-feature hit line
-        return out
+    if kind.startswith("multi"):  # multi-feature overview (11-10): no per-feature hit line unless --hits (11-21)
+        return [(bar, multi_hit_entry(bar, s.loc[bar])) for bar in s.index[1:]] if MULTI_HITS else out
     for bar in s.index[1:]:
         r = s.loc[bar]
         if kind == "coalesce":
@@ -133,13 +150,13 @@ def hit_cols(kind):
 
 
 def hit_rows(s, kind):
-    return 0 if kind.startswith("multi") else -(-(len(s) - 1) // hit_cols(kind))
+    return 0 if kind.startswith("multi") and not MULTI_HITS else -(-(len(s) - 1) // hit_cols(kind))
 
 
 def draw_hit_line(fig, s, kind, x0=0.05, y_last=None):
     """[Honest] The hit entries at the figure bottom, HIT_COLS per row (last row at y_last, rows
     stacked upwards so they never reach the tick labels), each after a square of its bar colour."""
-    y_last = y_last or {"coalesce": 0.13, "psc": 0.135}.get(kind, 0.095)  # footer +1 line (queue marker)  # footer 4 / 3 / 2 lines
+    y_last = y_last or {"coalesce": 0.13, "psc": 0.135, "multicp": 0.12}.get(kind, 0.095)  # footer +1 line (queue marker)  # footer 4 / 3 / 2 lines
     sq = 0.009  # square side, figure width fraction
     h = sq * fig.bbox.width / fig.bbox.height
     rows, cols = hit_rows(s, kind), hit_cols(kind)
@@ -149,7 +166,7 @@ def draw_hit_line(fig, s, kind, x0=0.05, y_last=None):
         fig.patches.append(matplotlib.patches.Rectangle((x, y - h / 2), sq, h, color=colour,
                                                        transform=fig.transFigure, figure=fig))
         fig.text(x + sq * 1.6, y, txt, ha="left", va="center",
-                 fontsize=FS_TICK + (-1 if kind == "psc" else 1),
+                 fontsize=FS_TICK + (-1 if kind == "psc" else 0 if kind.startswith("multi") else 1),
                  color=INK, fontweight="bold")
 
 
@@ -221,7 +238,9 @@ def plot(s, title, out, feature_name, kind, names):
     fig.suptitle(f"{base} + {feature_name.lower()} vs {base} alone: {title}", fontsize=FS_TITLE,
                  color=INK)
     draw_hit_line(fig, s, kind)
-    multi_note = "every run label in this run dir (single + multi-feature runs); per-feature hit details: the family plots"
+    multi_note = ("every run label in this run dir (single + multi-feature runs); " + (
+        "hit lines: seg = segment / bin cache hits over requests, asset = over asset files (all sites), PSC = rebuild / eligible"
+        if MULTI_HITS else "per-feature hit details: the family plots"))
     unit = {"multi": multi_note,
             "multicp": multi_note + "\nfollower = answered by an identical in-flight render (C) or a prefetch (P), latency = follower "
                        "wait; left work / asset: + prefetch renders' site work / asset (main log, dark rose hatched)",
@@ -242,7 +261,8 @@ def plot(s, title, out, feature_name, kind, names):
              "left out; mean over runs (" + ", ".join(f"{short(b)} {int(n)}" for b, n in s["runs"].items())
              + "), whisker = std over runs (2+ runs only)", ha="left", fontsize=FS_TICK - 2, color=MUTED)
     fig.subplots_adjust(left=0.05, right=0.99, top=0.88,
-                        bottom=0.145 + {"coalesce": 0.05, "psc": 0.065, "multicp": 0.02}.get(kind, 0.02) + hit_dy(kind) * hit_rows(s, kind),
+                        bottom=0.145 + {"coalesce": 0.05, "psc": 0.065, "multicp": 0.02}.get(kind, 0.02) + hit_dy(kind) * hit_rows(s, kind)
+                        + (0.035 if MULTI_HITS else 0),  # multi --hits: keep the hit rows off the 2-line tick labels
                         wspace=0.14)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=140)
@@ -304,9 +324,12 @@ def main(labels, feature_name, prefix, doc, names=None):
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--policy", default="mct")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--hits", action="store_true", help="multi only: add the per-bar cache hit line (11-21)")
     ap.add_argument("--extra", nargs="+", default=[], metavar="LABEL",
                     help="multi-feature labels appended after the family (opt-in, 11-10; default singles only, D104)")
     args = ap.parse_args()
+    global MULTI_HITS
+    MULTI_HITS = args.hits and prefix == "multi"
     assert all(single(l) for l in labels), f"family plots take single features only: {labels}"
     labels = list(labels) + args.extra
     s = load(args.run_dir, args.policy, multi=bool(args.extra) or prefix == "multi")

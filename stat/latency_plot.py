@@ -85,10 +85,24 @@ FEATURE_STYLE = {
     "AlfuPSC11": ("#0a3f3f", False),  # multi-feature (11-10): ideal PSC show, P under low load
     "SlfuAlfuP": ("#c0569a", False),
     "SlfuAlfuCP": ("#4a1430", False),
+    # 11-21 multi-feature labels of the D110 / D117 batches (my pick): S-based purple, A-based amber,
+    # S + A + one more = rose-plum, memory / bin variants dark / light purple, PSC teal
+    "SlfuC": ("#7b4fa8", False),
+    "SlfuP": ("#a77fc4", False),
+    "SlfuCP": ("#3b1f5a", False),
+    "AlfuC": ("#d08f1f", False),
+    "AlfuP": ("#e6b66a", False),
+    "AlfuCP": ("#7d4e08", False),
+    "SlfuAlfuC": ("#9e2a5e", False),
+    "SlfuAlfuPSC11": ("#1f5a5a", False),
+    "SlfuEq": ("#2e1a4a", False),
+    "B8lfuAlfu": ("#a58bc9", False),
+    "PSC0.5-0.5": ("#3a9e9e", False),
 }
 # Per-sequence feature plots show SINGLE-feature runs only (user 11-09); pair / multi-feature runs
 # (two features on at once) are analysed separately (stat/feature_plot/feature_summary.py).
-PAIRS = ("SlruP", "SlfuAlfu", "CP", "AlfuPSC11", "SlfuAlfuP", "SlfuAlfuCP")
+PAIRS = ("SlruP", "SlfuAlfu", "CP", "AlfuPSC11", "SlfuAlfuP", "SlfuAlfuCP", "SlfuC", "SlfuP", "SlfuCP", "AlfuC",
+         "AlfuP", "AlfuCP", "SlfuAlfuC", "SlfuAlfuPSC11", "SlfuEq", "B8lfuAlfu", "PSC0.5-0.5")
 SINGLES = tuple(f for f in FEATURE_STYLE if f not in PAIRS)
 
 
