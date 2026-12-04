@@ -209,3 +209,262 @@ small physical cluster (Raspberry Pi) used as a 'sanity check' cross-validation 
 
 service demand in data centers needs at least a 2-D description (one service-time number is not enough) -> supports per-stage (asset / work / net) time sources [not read: check before citing]
 - https://iris.unive.it/retrieve/6d2f7353-bdae-49f5-aa4f-f8a1f6a592c9/The_Impact_of_Service_Demand_Variability_on_Data_Center_Performance.pdf
+
+## Simulation inputs: client / site / machine / contention / sweep (added 2026-12-04, decisions D145-D147)
+Rule (D147): every sim decision that uses a research point or data gets its source + the exact data point used here. Full research: temp/sim_research/reports/Offload simulator inputs deep dive.md (+ research_notes/). Tags: [V] read in primary source, [S] secondary, [vendor], [derived] our own arithmetic, [check] bib field not verified yet. NOTE: DOIs / pages for reiss2012, delimitrou2013, leitner2016, kleijnen2015, crombecq2011, rfc6928 were filled from Claude's memory, not checked this session: verify each before the paper.
+
+### Our own data (not external cites, but the data points the sim decisions rest on)
+- Site body time ~ 6 d + MB x d / W, W ~ 0.3-0.4 MB per delay; om (30 ms) 178 ms + 78 ms/MB, rs (60 ms) 381 ms + 191 ms/MB, R2 0.27 / 0.34; 40 sitefix *_none runs, 11850 site requests -> D143 / D147 Q15 site bytes model. [measured: temp/sim_net/body_fit.py]
+- netem delay is on the SITE container's egress only -> main<->site RTT ~ d (not 2d). [measured: servers_container/offload_server/entrypoint.sh:186]
+- Co-located contention beta ~0.07-0.09 per other busy site on the same laptop; turnaround gap 80-100 ms (om, 30 ms) / 170-270 ms (rs, 60 ms) -> D147 Q7 / Q10 / Q16 defaults. [measured: sim prototypes 2026-11-21, kb/project/simulation/prototypes.md]
+- Sim 13-20 % too fast on the 1 h bursty run (burst block mct 63-67 vs real 80.6 s) -> D147 Q16 sustained-load derate. [measured: prototypes.md]
+
+### Clients (D147 Q18 client classes; numbers configurable)
+fixed-access idle RTT to the nearest test server: fibre 7-14 ms, cable 12-24 ms, DSL 23-34 ms [V] -> client class RTT medians C1 10 ms, C2 20 ms, C4 60 ms (slow DSL tier ~61 ms)
+
+"@techreport{fcc2023mba,
+author = {{Federal Communications Commission}},
+year = {2023},
+title = {Measuring Broadband America: Thirteenth Report, Fixed Broadband},
+institution = {FCC Office of Engineering and Technology},
+url = {https://data.fcc.gov/download/measuring-broadband-america/2023/2023-Fixed-Measuring-Broadband-America-Report.pdf},
+note = {Accessed 2026-12-04; data year 2022 [check exact title / edition]}
+}"
+
+UK 2025 medians: fixed 147 Mbit/s down / 12 ms, mobile 68 Mbit/s / 32 ms (Ookla, via ISPreview) [S] -> C1 downlink upper reference, C3 mobile RTT 32 ms
+
+"@misc{ispreview2025ookla,
+author = {{ISPreview}},
+year = {2025},
+title = {2025 vs 2024 UK Broadband and Mobile Speeds vs the World (Ookla Speedtest Global Index)},
+howpublished = {\url{https://www.ispreview.co.uk/index.php/2025/12/2025-vs-2024-uk-broadband-and-mobile-speeds-vs-the-world.html}},
+note = {Accessed 2026-12-04; secondary report of Ookla data}
+}"
+
+2 MB download time 5G 0.3 s, 4G 0.7 s, 3G 4.9 s -> ~53 / 23 Mbit/s effective [derived]; UK mobile connections 4G 71 %, 5G 28 % [V] -> C3 mobile downlink 30 Mbit/s (sweep 15-50), replaces first-pass 10 Mbit/s
+
+"@misc{ofcom_mobile_matters,
+author = {{Ofcom}},
+title = {Mobile Matters: download speeds, connection rates and latency levels revealed},
+howpublished = {\url{https://www.ofcom.org.uk/phones-and-broadband/mobile-phones/mobile-matters-download-speeds-connection-rates-and-latency-levels-revealed}},
+note = {Accessed 2026-12-04 [check year]}
+}"
+
+Puffer (real users, US 2019-20): streams with mean throughput < 6 Mbit/s = 19.8 % of streams but 83 % of stall time [V] -> C4 constrained class 4 Mbit/s (cap 6), share 10 % (sweep 5-20 %); also 'traces mislead: test in situ'
+
+"@inproceedings{yan2020puffer,
+author = {Yan, Francis Y. and Ayers, Hudson and Zhu, Chenzhi and Fouladi, Sadjad and Hong, James and Zhang, Keyi and Levis, Philip and Winstein, Keith},
+year = {2020},
+title = {Learning in situ: a randomized experiment in video streaming},
+booktitle = {17th USENIX Symposium on Networked Systems Design and Implementation (NSDI)},
+pages = {495--511}
+}"
+
+Wi-Fi hop latency long tail (p99 ~250 ms on some samples) [S] -> optional Wi-Fi tail in C2
+
+"@inproceedings{sui2016wifi,
+author = {Sui, Kaixin and others},
+year = {2016},
+title = {Characterizing and Improving WiFi Latency in Large-Scale Operational Networks},
+booktitle = {Proceedings of ACM MobiSys},
+note = {[check full author list / pages]}
+}"
+
+bandwidth trace sets used by ABR studies (context only, not used as numbers): Norway 3G/HSDPA commute traces; Ireland 4G LTE traces (NOT Belgium, first-pass error)
+
+"@inproceedings{riiser2013hsdpa,
+author = {Riiser, Haakon and Vigmostad, Paul and Griwodz, Carsten and Halvorsen, P{\aa}l},
+year = {2013},
+title = {Commute path bandwidth traces from 3G networks: analysis and applications},
+booktitle = {Proceedings of the 4th ACM Multimedia Systems Conference (MMSys)}
+}"
+
+"@inproceedings{raca2018lte,
+author = {Raca, Darijo and Quinlan, Jason J. and Zahran, Ahmed H. and Sreenan, Cormac J.},
+year = {2018},
+title = {Beyond throughput: a 4G LTE dataset with channel and context metrics},
+booktitle = {Proceedings of the 9th ACM Multimedia Systems Conference (MMSys)}
+}"
+
+### Offload-site network (D147 Q15 body model, Q19 site tiers)
+Azure inter-region P50 RTT (directional, no jitter): UK South-UK West 7 ms, -North Europe 12 ms, -Spain Central 25 ms, -East US 78 ms, -Japan East 229 ms, -Australia East 261 ms [V] -> site tiers near ~7, mid 10-30, far 70-170, very far 200-260 ms
+
+"@misc{azure_latency,
+author = {{Microsoft}},
+title = {Azure network round-trip latency statistics},
+howpublished = {\url{https://learn.microsoft.com/en-us/azure/networking/azure-network-latency}},
+note = {Accessed 2026-12-04; data to 2026-07-30}
+}"
+
+5G mmWave edge ~3 km away still ~6 ms RTT (wireless floor) [V] -> near tier floor ~6-7 ms
+
+"@inproceedings{narayanan2021variegated,
+author = {Narayanan, Arvind and others},
+year = {2021},
+title = {A Variegated Look at 5G in the Wild: Performance, Power, and QoE Implications},
+booktitle = {Proceedings of ACM SIGCOMM},
+note = {[check full author list / pages]}
+}"
+
+TCP initial window 10 segments (~14.6 KB) [V] -> slow-start rounds log2(1 + S / 14.6 KB) term in the site body model
+
+"@misc{rfc6928,
+author = {Chu, Jerry and Dukkipati, Nandita and Cheng, Yuchung and Mathis, Matt},
+year = {2013},
+title = {Increasing TCP's Initial Window},
+howpublished = {RFC 6928, IETF},
+doi = {10.17487/RFC6928}
+}"
+
+AWS: single flow capped at 5 Gbit/s outside a cluster placement group [V]; GCP: 3 Gbit/s per 5-tuple outside a VPC, ~2 Gbit/s egress per vCPU [V] -> cloud sites: bandwidth term negligible for 1-5 MB bodies (4.7 MB at 3 Gbit/s ~13 ms [derived]); bytes term only for edge / consumer uplinks
+
+"@misc{aws_ec2_bandwidth,
+author = {{Amazon Web Services}},
+title = {Amazon EC2 instance network bandwidth},
+howpublished = {\url{https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html}},
+note = {Accessed 2026-12-04}
+}"
+
+"@misc{gcp_network_bandwidth,
+author = {{Google Cloud}},
+title = {Network bandwidth (Compute Engine)},
+howpublished = {\url{https://docs.cloud.google.com/compute/docs/network-bandwidth}},
+note = {Accessed 2026-12-04}
+}"
+
+### Machines (D146 Q12 machine factor x residual)
+Google 2011 trace: normalised CPU capacity 0.5 on 92.7 %, 1.0 on 6.3 %, 0.25 on 1.0 % of machines [V] -> few platforms, ~2x steps -> 2 speed classes (ratio sweep 1.3-4); first-pass 20/50/30 split had no source
+
+"@inproceedings{reiss2012heterogeneity,
+author = {Reiss, Charles and Tumanov, Alexey and Ganger, Gregory R. and Katz, Randy H. and Kozuch, Michael A.},
+year = {2012},
+title = {Heterogeneity and dynamicity of clouds at scale: Google trace analysis},
+booktitle = {Proceedings of the Third ACM Symposium on Cloud Computing (SoCC)},
+doi = {10.1145/2391229.2391236}
+}"
+
+3-5 server generations per datacentre; heterogeneity-blind scheduling +22 % mean slowdown; interference-blind +34 % mean, some apps > 2x on 1000 EC2 servers [V] -> heterogeneity + contention matter at scale (motivates beta sweep)
+
+"@inproceedings{delimitrou2013paragon,
+author = {Delimitrou, Christina and Kozyrakis, Christos},
+year = {2013},
+title = {Paragon: QoS-aware scheduling for heterogeneous datacenters},
+booktitle = {Proceedings of the 18th International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS)},
+pages = {77--88},
+doi = {10.1145/2451116.2451125}
+}"
+
+speed ratio between hardware generations is workload-dependent (ResNet-50 ~10x V100 vs K80, A3C ~2x) [V] -> ratio is a sweep axis, not one number
+
+"@inproceedings{narayanan2020gavel,
+author = {Narayanan, Deepak and Santhanam, Keshav and Kazhamiaka, Fiodar and Phanishayee, Amar and Zaharia, Matei},
+year = {2020},
+title = {Heterogeneity-Aware Cluster Scheduling Policies for Deep Learning Workloads},
+booktitle = {14th USENIX Symposium on Operating Systems Design and Implementation (OSDI)}
+}"
+
+run-to-run CV of CPU benchmarks: ~0.1-2 % on dedicated instance types (m3.large 0.13 %), 12-20 % on shared / burstable (t1.micro) [V] -> per-job noise sigma 0.03 dedicated, 0.15 shared
+
+"@article{leitner2016patterns,
+author = {Leitner, Philipp and Cito, J{\'u}rgen},
+year = {2016},
+title = {Patterns in the Chaos -- A Study of Performance Variation and Predictability in Public IaaS Clouds},
+journal = {ACM Transactions on Internet Technology},
+volume = {16},
+number = {3},
+doi = {10.1145/2885497}
+}"
+
+GPU vs CPU encode: NO peer-reviewed ratio found; informal NVENC vs x264 medium 720p ~2.7x (forum) [unverified] -> tier ratio = own testbed measurement (D147 Q17); cite only as 'informal reports suggest 2-3x'
+- https://forums.developer.nvidia.com/t/nvenc-pascal-vs-x264-medium-preset/70536
+- https://www.streamingmedia.com/Articles/Editorial/Featured-Articles/Hardware-Based-Transcoding-Solutions-Roundup-Testing-Performance-134039.aspx [S]
+
+### Contention, setup gap, sustained load (D147 Q7 / Q10 / Q16)
+co-located Alibaba trace: CPI and cache misses rise with host utilisation (CPU 40 %+, memory 80 %+), no per-co-runner number [V] -> beta linear for 2-3 co-runners, optional convex term at high utilisation
+
+"@inproceedings{cheng2018alibaba,
+author = {Cheng, Yue and Chai, Zheng and Anwar, Ali},
+year = {2018},
+title = {Characterizing Co-located Datacenter Workloads: An Alibaba Case Study},
+booktitle = {Proceedings of the 9th Asia-Pacific Workshop on Systems (APSys)},
+url = {https://arxiv.org/abs/1808.02919}
+}"
+
+GPU time-slicing vs MIG (vendor): 0.76 vs 1.00 req/s per GPU, no isolation with time-slicing [vendor] -> GPU sharing mode parameter (time-slicing beta ~1, MIG ~0)
+- https://developer.nvidia.com/blog/?p=114752 [vendor; check exact title]
+
+consumer GeForce NVENC concurrent session cap raised 3 -> 5 [S] -> consumer-GPU site queues above 5 encodes
+- https://www.tomshardware.com/news/nvidia-increases-concurrent-nvenc-sessions-on-consumer-gpus
+
+serverless cold start medians 0.1-2 s across regions, up to ~7 s in one region; LogNormal fit [V] -> cold-start tail p 1-5 %, median 0.2-3 s (sweep)
+
+"@inproceedings{joosen2025coldstart,
+author = {Joosen, Artjom and others},
+year = {2025},
+title = {Serverless Cold Starts and Where to Find Them},
+booktitle = {Proceedings of the European Conference on Computer Systems (EuroSys)},
+url = {https://arxiv.org/abs/2410.06145},
+note = {[check full author list / pages]}
+}"
+
+laptop sustained-load loss ~20 % (fan-cooled) to ~40 % (passive) in reviewer tests [S] -> derate default 0.15, sweep 0-0.4; our 13-20 % sim gap sits inside -> confirm with the clock-log run
+- https://www.notebookcheck.net/Opinion-It-s-time-we-talked-about-throttling-in-reviews.234232.0.html
+
+### Sweep + replication method (D146 Q13, D147 Q14)
+design and analysis of simulation experiments, sequential designs [V publisher page] -> adaptive 1-D sweep framing
+
+"@book{kleijnen2015design,
+author = {Kleijnen, Jack P. C.},
+year = {2015},
+title = {Design and Analysis of Simulation Experiments},
+edition = {2nd},
+series = {International Series in Operations Research \& Management Science},
+volume = {230},
+publisher = {Springer},
+doi = {10.1007/978-3-319-18087-8}
+}"
+
+LOLA-Voronoi sequential design: refine where local nonlinearity (gradient) is high + explore sparse regions [S] -> 'add points where the growth rate changes' rule (supervisor). SIAM 2011 cite from the first pass NOT confirmed: use these
+
+"@article{crombecq2011sequential,
+author = {Crombecq, Karel and Laermans, Eric and Dhaene, Tom},
+year = {2011},
+title = {Efficient space-filling and non-collapsing sequential design strategies for simulation-based modeling},
+journal = {European Journal of Operational Research},
+volume = {214},
+number = {3},
+pages = {683--696},
+doi = {10.1016/j.ejor.2011.05.032},
+note = {[check title vs DOI]}
+}"
+
+treed Gaussian-process active learning for adaptive design (option for 2+ axes) [S]
+
+"@article{gramacy2009adaptive,
+author = {Gramacy, Robert B. and Lee, Herbert K. H.},
+year = {2009},
+title = {Adaptive Design and Analysis of Supercomputer Experiments},
+journal = {Technometrics},
+volume = {51},
+number = {2},
+pages = {130--145},
+doi = {10.1198/tech.2009.0015}
+}"
+
+stochastic kriging: metamodel that takes per-point simulation noise variance (points with different replication counts) [S]
+
+"@article{ankenman2010stochastic,
+author = {Ankenman, Bruce and Nelson, Barry L. and Staum, Jeremy},
+year = {2010},
+title = {Stochastic Kriging for Simulation Metamodeling},
+journal = {Operations Research},
+volume = {58},
+number = {2},
+pages = {371--382},
+doi = {10.1287/opre.1090.0754}
+}"
+
+MSER-5 warm-up deletion evaluated as efficient / effective / robust [S] -> warm-up removal per run before CIs (D147 Q14)
+- https://link.springer.com/content/pdf/10.1057%2Fjos.2010.19.pdf [Hoad, Robinson et al.; check exact paper]
+
+Vidur accuracy: arXiv abstract < 9 % latency error; MLSys poster says < 5 % (conflict; cite the paper's 9 %) -> D145 accuracy target ~5-10 % + same ranking (agrawal2024vidur above)
