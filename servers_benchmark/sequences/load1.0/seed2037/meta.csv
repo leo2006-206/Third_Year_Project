@@ -1,0 +1,5 @@
+alpha,cluster,parts,n_per_part,n_total,real_rho_per_part,load_est
+0.5,case1,servers_benchmark/sequences/rho0.6 + servers_benchmark/sequences/seed2046_rho0.4,224 + 156,380,0.599 + 0.399,0.998
+0.5,case2,servers_benchmark/sequences/rho0.6 + servers_benchmark/sequences/seed2046_rho0.4,214 + 149,363,0.598 + 0.401,0.999
+1.2,case1,servers_benchmark/sequences/rho0.6 + servers_benchmark/sequences/seed2046_rho0.4,219 + 146,365,0.602 + 0.400,1.002
+1.2,case2,servers_benchmark/sequences/rho0.6 + servers_benchmark/sequences/seed2046_rho0.4,208 + 137,345,0.598 + 0.398,0.996

@@ -1,0 +1,32 @@
+case1 om: 5768 run requests; cpu 90/145 kinds measured (run/calibration 0.79), gpu 98/145 kinds measured (run/calibration 1.35), llvm 100/145 kinds measured (run/calibration 1.31)
+case1 rs: 5095 run requests; cpu 84/145 kinds measured (run/calibration 1.06), gpu 98/145 kinds measured (run/calibration 2.20), llvm 96/145 kinds measured (run/calibration 1.92)
+case2 om: 5377 run requests; gpu 92/145 kinds measured (run/calibration 1.29)
+case2 rs: 4139 run requests; gpu 95/145 kinds measured (run/calibration 2.15)
+
+show popularity ranking: f1_full.json, forecast.json, f1.json, forest720_leaves.json, spiders.json, forest720.json
+representative window: attempt 4 (show share tolerance 0.03)
+
+=== alpha=0.5: 3000 viewers, 24571 segment requests ===
+segments/viewer: mean 8.19, median 6, p90 19, max 30 | session 67s | videos/viewer 3.41 | combination changes/viewer 0.94
+segment share: 0s 0.42, 10s 0.17, 20s 0.13, 30s 0.08, 40s 0.06, 50s 0.05, 60s 0.04, 70s 0.03, 80s 0.02
+distinct kinds: 145/145, top-10 0.45
+show share: f1_full.json 0.31, forecast.json 0.22, f1.json 0.18, spiders.json 0.11, forest720_leaves.json 0.10, forest720.json 0.08
+  case1: capacity 387 req/600s [om_gpu=91 om_llvm=79 om_cpu=28 rs_gpu=82 rs_llvm=76 rs_cpu=31] -> lambda_req 0.507/s, lambda_viewers 0.0582/s, 304 requests from 41 viewers in window, real rho 0.801, first half 0.47
+    show share window/expected: f1_full 0.32/0.31, forecast 0.23/0.22, f1 0.19/0.18, spiders 0.09/0.11, forest720_leaves 0.11/0.10, forest720 0.07/0.08
+  case2: capacity 363 req/600s [om_gpu=98 om_gpu=98 rs_gpu=83 rs_gpu=83] -> lambda_req 0.492/s, lambda_viewers 0.0472/s, 295 requests from 35 viewers in window, real rho 0.802, first half 0.68
+    show share window/expected: f1_full 0.33/0.31, forecast 0.21/0.22, f1 0.19/0.18, spiders 0.10/0.11, forest720_leaves 0.11/0.10, forest720 0.05/0.08
+
+show popularity ranking: f1_full.json, forecast.json, f1.json, forest720_leaves.json, spiders.json, forest720.json
+representative window: attempt 60 (show share tolerance 0.03)
+
+=== alpha=1.2: 3000 viewers, 23705 segment requests ===
+segments/viewer: mean 7.90, median 6, p90 18, max 30 | session 65s | videos/viewer 3.24 | combination changes/viewer 0.90
+segment share: 0s 0.41, 10s 0.16, 20s 0.13, 30s 0.09, 40s 0.07, 50s 0.05, 60s 0.04, 70s 0.03, 80s 0.02
+distinct kinds: 142/145, top-10 0.39
+show share: f1_full.json 0.49, forecast.json 0.22, f1.json 0.14, spiders.json 0.06, forest720_leaves.json 0.06, forest720.json 0.04
+  case1: capacity 371 req/600s [om_gpu=89 om_llvm=76 om_cpu=26 rs_gpu=79 rs_llvm=72 rs_cpu=29] -> lambda_req 0.502/s, lambda_viewers 0.0675/s, 301 requests from 43 viewers in window, real rho 0.801, first half 0.37
+    show share window/expected: f1_full 0.51/0.49, forecast 0.20/0.22, f1 0.15/0.14, spiders 0.05/0.06, forest720_leaves 0.05/0.06, forest720 0.06/0.04
+  case2: capacity 350 req/600s [om_gpu=96 om_gpu=96 rs_gpu=79 rs_gpu=79] -> lambda_req 0.473/s, lambda_viewers 0.0662/s, 284 requests from 43 viewers in window, real rho 0.798, first half 0.36
+    show share window/expected: f1_full 0.49/0.49, forecast 0.21/0.22, f1 0.15/0.14, spiders 0.05/0.06, forest720_leaves 0.04/0.06, forest720 0.06/0.04
+
+[Done] sequences written to servers_benchmark/sequences/seed2049
