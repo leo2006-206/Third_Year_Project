@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::cost_predict::{backend_names, percent_decode};
 use crate::mod_load_balancer::base_balancer::OffloadSite;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CostLookup {
     times: HashMap<(String, String), f64>, // (config, request path) -> work s (om)
 }

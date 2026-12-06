@@ -42,13 +42,13 @@ impl Stage {
 }
 
 /// `t = a + sum(beta * x[index])`, only the non-zero coefficients are kept.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StageModel {
     a: f64,
     beta: Vec<(usize, f64)>, // (column in features.csv, coefficient)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CostPredictor {
     models: HashMap<(Stage, String), StageModel>,
     features: HashMap<String, Vec<f64>>, // request path -> feature values (features.csv columns)
@@ -199,6 +199,13 @@ impl CostPredictor {
             + self.stage_time(Stage::Encode, &enc, full)?
             + self.stage_time(Stage::Encode, &enc, sub)?;
         Some(one_pass * full[self.seg_frac])
+    }
+
+    /// [Honest] Cost model prediction for any request path: plain / sub `<k>` / rebuild `<k>+<n>`
+    /// (their own features.csv rows), else a one-pass pair `<k>*<n>` (full + one more encode).
+    pub fn predict_any(&self, path: &str, site: &OffloadSite) -> Option<f64> {
+        self.predict(path, site)
+            .or_else(|| self.predict_pair(path, site))
     }
 
     /// [Honest] Feature row of `path` (as written, else percent-decoded).

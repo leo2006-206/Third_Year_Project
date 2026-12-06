@@ -286,27 +286,11 @@ fn main() -> io::Result<()> {
         println!("Offload site: {} ({})", site.endpoint, site.name);
     }
 
-    match policy.as_str() {
-        "rr" => serve(lb::RoundRobinLB::new(offload_url)),
-        "iwrr" => serve(lb::InterleavedWeightedRRLB::new(offload_url)),
-        "esce" => serve(lb::EsceLB::new(offload_url)),
-        "throttled" => serve(lb::ThrottledLB::new(offload_url)),
-        // at most 2 requests per site: the next job is already at the site when one ends (no idle gap)
-        "throttled2" => serve(lb::Throttled2LB::new(offload_url)),
-        "mct" => serve(or_exit(main_state::mct_balancer(offload_url))),
-        "mct_lookup" => serve(or_exit(main_state::mct_lookup_balancer(offload_url))),
-        "mct_const" => serve(main_state::mct_const_balancer(offload_url)),
-        "mct_const_flat" => serve(main_state::mct_const_flat_balancer(offload_url)),
-        "aco" => serve(or_exit(main_state::aco_balancer(offload_url))),
-        "aco_const" => serve(main_state::aco_const_balancer(offload_url)),
-        other => {
-            eprintln!(
-                "Unknown policy '{other}' (expected {})",
-                lb::POLICIES.join(" | ")
-            );
-            std::process::exit(2);
-        }
-    }
+    let kind: lb::PolicyKind = policy.parse().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    serve(or_exit(main_state::build_balancer(kind, offload_url)))
 }
 
 /// A policy that can't load its data (cost model, lookup table) is a usage error: say why, exit 2

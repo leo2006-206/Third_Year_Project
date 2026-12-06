@@ -526,7 +526,10 @@ mod test {
     #[test]
     fn test_step_target_rule() {
         // ideal show (11-10): k1 / k2 cheap bottom skipped, k3 +6.5 s, k4 / k5 +0 -> k3
-        assert_eq!(step_target(&[-0.57, -0.57, 5.89, 5.89, 5.89], 1.0, 1.0), Some(2));
+        assert_eq!(
+            step_target(&[-0.57, -0.57, 5.89, 5.89, 5.89], 1.0, 1.0),
+            Some(2)
+        );
         // fixture saves 0.5 / 2 / 3: start at k2, k3 gains 1.0 (>= step 1) -> k3; step 1.5 -> k2
         assert_eq!(step_target(&[0.5, 2.0, 3.0], 1.0, 1.0), Some(2));
         assert_eq!(step_target(&[0.5, 2.0, 3.0], 1.0, 1.5), Some(1));

@@ -1,28 +1,62 @@
-// use std::net::ToSocketAddrs;
 use std::future::Future;
 use std::sync::Arc;
+
+use super::decision::{CompleteDecision, SelectDecision};
+
+/// Result of a policy's `select` / `try_select` / `select_wait`:
+/// the chosen worker index, the opaque ticket to hand back to `complete`, and the
+/// structured decision record for logging.
+#[derive(Debug)]
+pub struct SelectOutcome<T> {
+    pub worker_idx: usize,
+    pub ticket: T,
+    pub decision: SelectDecision,
+}
+
+impl<T> SelectOutcome<T> {
+    pub fn map_ticket<U>(self, f: impl FnOnce(T) -> U) -> SelectOutcome<U> {
+        SelectOutcome {
+            worker_idx: self.worker_idx,
+            ticket: f(self.ticket),
+            decision: self.decision,
+        }
+    }
+}
 
 pub trait LoadBalancerPolicy: Send + Sync {
     // What select hands to complete for the same request (e.g. MCT's predicted cost), () if nothing.
     // Associated type defaults are unstable, so every policy names it
     type Ticket: Send;
     fn new(offloads: &[OffloadSite]) -> Self;
-    fn select(&self, key: Option<&str>, workers: &[OffloadSite]) -> (usize, Self::Ticket);
+    fn select(&self, key: Option<&str>, workers: &[OffloadSite]) -> SelectOutcome<Self::Ticket>;
+    /// Non-blocking selection: returns `None` when a throttling policy has no free slot and the
+    /// caller must park and retry after a `complete()`. Non-throttling policies always return `Some`.
+    fn try_select(
+        &self,
+        key: Option<&str>,
+        workers: &[OffloadSite],
+    ) -> Option<SelectOutcome<Self::Ticket>> {
+        Some(self.select(key, workers))
+    }
     // For a policy that may hold a request until a site is free (e.g. Throttled); the others
     // decide at once. impl Future + Send, not async fn: the main server spawns the request task
     fn select_wait(
         &self,
         key: Option<&str>,
         workers: &[OffloadSite],
-    ) -> impl Future<Output = (usize, Self::Ticket)> + Send {
+    ) -> impl Future<Output = SelectOutcome<Self::Ticket>> + Send {
         std::future::ready(self.select(key, workers))
     }
     fn complete(
         &self,
-        _worker_idx: usize,
-        _ticket: Self::Ticket,
-        _feedback: Option<&TimesFeedback>,
-    ) {
+        worker_idx: usize,
+        ticket: Self::Ticket,
+        feedback: Option<&TimesFeedback>,
+    ) -> CompleteDecision;
+    /// Concrete policy type name for startup logs (matches `std::any::type_name::<Self>()` for
+    /// concrete policies; overridden by the `Policy` enum to report its active variant's type).
+    fn policy_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
     }
 }
 
@@ -43,7 +77,7 @@ pub mod config {
         Cpu,
         Gpu,
     }
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Config {
         pub decode: Decode,
         pub render: Render,
@@ -96,7 +130,8 @@ pub struct SelectionGuard<'a, P: LoadBalancerPolicy> {
     pub endpoint: &'a str,
     pub name: &'a str,
     pub config: config::Config,
-    worker_idx: usize,
+    pub worker_idx: usize,
+    decision: SelectDecision,
     policy: Arc<P>,
     ticket: Option<P::Ticket>, // Some until the request is reported to the policy
 }
@@ -113,41 +148,82 @@ impl<P: LoadBalancerPolicy> LoadBalancer<P> {
         let addrs: Vec<OffloadSite> = addrs.into_iter().collect();
 
         assert!(!addrs.is_empty(), "addrs must not empty");
-        // for addr in &addrs {
-        //     assert!(addr.to_socket_addrs().is_ok(), "addr must be valid address");
-        // }
 
         Self {
             workers: addrs,
             policy: Arc::new(policy),
         }
     }
+    pub fn workers(&self) -> &[OffloadSite] {
+        &self.workers
+    }
+    pub fn policy(&self) -> &P {
+        &self.policy
+    }
+    /// Type name matching `std::any::type_name_of_val(&LoadBalancer<ConcretePolicy>)`, even when
+    /// `P` is the dynamic `Policy` enum.
+    pub fn type_name(&self) -> String {
+        let outer = std::any::type_name::<Self>();
+        let prefix = outer.split('<').next().unwrap_or(outer);
+        format!("{prefix}<{}>", self.policy.policy_type_name())
+    }
     pub fn select(&self, key: Option<&str>) -> SelectionGuard<'_, P> {
-        let (idx, ticket) = self.policy.select(key, &self.workers);
-        self.guard(idx, ticket)
+        let outcome = self.policy.select(key, &self.workers);
+        self.guard(outcome)
+    }
+    /// Non-blocking selection returning `None` if a throttling policy has no free slot.
+    pub fn try_select(&self, key: Option<&str>) -> Option<SelectionGuard<'_, P>> {
+        self.policy
+            .try_select(key, &self.workers)
+            .map(|outcome| self.guard(outcome))
     }
     // Same as select, but waits if the policy holds the request (main server path)
     pub async fn select_wait(&self, key: Option<&str>) -> SelectionGuard<'_, P> {
-        let (idx, ticket) = self.policy.select_wait(key, &self.workers).await;
-        self.guard(idx, ticket)
+        let outcome = self.policy.select_wait(key, &self.workers).await;
+        self.guard(outcome)
     }
-    fn guard(&self, idx: usize, ticket: P::Ticket) -> SelectionGuard<'_, P> {
+    /// Lifetime-free selection returning the raw outcome (for DES / simulator engines that store
+    /// in-flight tickets across events).
+    pub fn select_ticket(&self, key: Option<&str>) -> SelectOutcome<P::Ticket> {
+        self.policy.select(key, &self.workers)
+    }
+    /// Lifetime-free non-blocking selection (for DES / simulator engines).
+    pub fn try_select_ticket(&self, key: Option<&str>) -> Option<SelectOutcome<P::Ticket>> {
+        self.policy.try_select(key, &self.workers)
+    }
+    /// Lifetime-free completion corresponding to `select_ticket` / `try_select_ticket`.
+    pub fn complete_ticket(
+        &self,
+        worker_idx: usize,
+        ticket: P::Ticket,
+        feedback: Option<&TimesFeedback>,
+    ) -> CompleteDecision {
+        self.policy.complete(worker_idx, ticket, feedback)
+    }
+    fn guard(&self, outcome: SelectOutcome<P::Ticket>) -> SelectionGuard<'_, P> {
+        let idx = outcome.worker_idx;
         SelectionGuard {
             endpoint: &self.workers[idx].endpoint,
             name: &self.workers[idx].name,
             config: self.workers[idx].config,
             worker_idx: idx,
+            decision: outcome.decision,
             policy: Arc::clone(&self.policy),
-            ticket: Some(ticket),
+            ticket: Some(outcome.ticket),
         }
     }
 }
 
 impl<P: LoadBalancerPolicy> SelectionGuard<'_, P> {
-    pub fn finish(mut self, feedback: Option<&TimesFeedback>) {
-        if let Some(ticket) = self.ticket.take() {
-            self.policy.complete(self.worker_idx, ticket, feedback);
-        }
+    pub fn decision(&self) -> &SelectDecision {
+        &self.decision
+    }
+    pub fn finish(mut self, feedback: Option<&TimesFeedback>) -> CompleteDecision {
+        let ticket = self
+            .ticket
+            .take()
+            .expect("SelectionGuard::finish called only once");
+        self.policy.complete(self.worker_idx, ticket, feedback)
     }
 }
 
@@ -155,7 +231,7 @@ impl<P: LoadBalancerPolicy> Drop for SelectionGuard<'_, P> {
     fn drop(&mut self) {
         // still Some -> finish was never called (early return / error)
         if let Some(ticket) = self.ticket.take() {
-            self.policy.complete(self.worker_idx, ticket, None);
+            let _ = self.policy.complete(self.worker_idx, ticket, None);
         }
     }
 }
