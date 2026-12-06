@@ -14,7 +14,9 @@ use rust_obm::mod_load_balancer as lb;
 use rust_obm::mod_load_balancer::base_balancer as blb;
 
 use crate::lib_http as http;
-use crate::lib_main_state::{SegmentCoalescer, ServerState};
+use crate::lib_main_state::{
+    SegmentCoalescer, ServerState, log_complete_decision, log_select_decision,
+};
 use crate::lib_server_main as sm;
 use crate::lib_util as util;
 
@@ -110,6 +112,45 @@ pub struct OffloadError<'a> {
     pub err: io::Error,
 }
 
+/// RAII wrapper over [`lb::SelectionGuard`] that prints today's exact `rust_server` policy
+/// decision logs on both `select` and `complete` (including early returns / timeouts / drops).
+struct LoggingGuard<'a, P: blb::LoadBalancerPolicy>(Option<lb::SelectionGuard<'a, P>>);
+
+impl<'a, P: blb::LoadBalancerPolicy> LoggingGuard<'a, P> {
+    fn new(guard: lb::SelectionGuard<'a, P>) -> Self {
+        log_select_decision(guard.decision());
+        Self(Some(guard))
+    }
+
+    fn endpoint(&self) -> &'a str {
+        self.0.as_ref().expect("guard active").endpoint
+    }
+
+    fn name(&self) -> &'a str {
+        self.0.as_ref().expect("guard active").name
+    }
+
+    fn config(&self) -> lb::config::Config {
+        self.0.as_ref().expect("guard active").config
+    }
+
+    fn finish(mut self, feedback: Option<&lb::TimesFeedback>) {
+        if let Some(guard) = self.0.take() {
+            let done = guard.finish(feedback);
+            log_complete_decision(&done);
+        }
+    }
+}
+
+impl<P: blb::LoadBalancerPolicy> Drop for LoggingGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            let done = guard.finish(None);
+            log_complete_decision(&done);
+        }
+    }
+}
+
 /// Renders the request on a site chosen by the load balancer and returns the whole segment;
 /// never talks to the client. `path` is what the site renders (and what the load balancer
 /// prices): the client's path, or a PSC pair / rebuild path. `body` = None: a GET; Some: a POST
@@ -134,13 +175,17 @@ pub async fn fetch_offload<'a, P: blb::LoadBalancerPolicy + 'static>(
     // A policy may hold the request until a site is free (throttled): that wait is reported
     // on its own (X-OBM-Wait), and the network time starts after it
     let t_wait_start = Instant::now();
-    let target_offload = state.balancer.select_wait(Some(path)).await;
+    let target_offload = LoggingGuard::new(state.balancer.select_wait(Some(path)).await);
     let t_wait = t_wait_start.elapsed().as_millis() as i64;
     let t_start = Instant::now();
-    let site = target_offload.name;
+    let site = target_offload.name();
 
     // On an early return the selection guard is dropped, which reports the site as done
-    let connect = with_timeout(CONNECT_TIMEOUT, TcpStream::connect(target_offload.endpoint)).await;
+    let connect = with_timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect(target_offload.endpoint()),
+    )
+    .await;
     let mut offload_steam = match connect {
         Ok(stream) => stream,
         Err(err) => return Ok(Err(OffloadError { site, err })),
@@ -148,14 +193,14 @@ pub async fn fetch_offload<'a, P: blb::LoadBalancerPolicy + 'static>(
 
     match body {
         None => {
-            let message = request_get(path, target_offload.endpoint, MAIN_SERVER_AGENT, &[]);
+            let message = request_get(path, target_offload.endpoint(), MAIN_SERVER_AGENT, &[]);
             send_raw(&mut offload_steam, &message).await?;
         }
         Some(body) => {
             let head = request_with_body(
                 "POST",
                 path,
-                target_offload.endpoint,
+                target_offload.endpoint(),
                 MAIN_SERVER_AGENT,
                 body.len(),
             );
@@ -171,7 +216,8 @@ pub async fn fetch_offload<'a, P: blb::LoadBalancerPolicy + 'static>(
         Ok(parts) => parts,
         Err(err) => return Ok(Err(OffloadError { site, err })),
     };
-    let (new_head, times) = sm::time_append_header(&head, t_start, t_wait, target_offload.endpoint);
+    let (new_head, times) =
+        sm::time_append_header(&head, t_start, t_wait, target_offload.endpoint());
 
     // 2. Whole body into a buffer (the cache / followers take it from here) and check its
     //    length against Content-Length; nothing has been sent to the client yet, so a short or
@@ -194,7 +240,7 @@ pub async fn fetch_offload<'a, P: blb::LoadBalancerPolicy + 'static>(
 
     // The site's part is over: report it (with timings) before anyone talks to the client
     let total_ms = t_wait + times.t_net + times.t_queue + times.t_asset + times.t_work;
-    let config = target_offload.config;
+    let config = target_offload.config();
     target_offload.finish(Some(&times));
 
     Ok(Ok(RenderedSegment {
@@ -627,13 +673,7 @@ mod test {
         );
         let dir = std::env::temp_dir().join(format!("obm_psc_test_{dir}_{}", std::process::id()));
         let psc = psc_on.then(|| Psc {
-            policy: PscPolicy::new(
-                CutTable::from_csv(CUTS).unwrap(),
-                0.5,
-                1.0,
-                1,
-                600.0,
-            ),
+            policy: PscPolicy::new(CutTable::from_csv(CUTS).unwrap(), 0.5, 1.0, 1, 600.0),
             store: PolicyCache::new(&dir, 1 << 20, CachePolicy::Lfu).unwrap(),
             mib: 1,
             cost: CostPredictor::from_csv(COEF, FEATURES).unwrap(),

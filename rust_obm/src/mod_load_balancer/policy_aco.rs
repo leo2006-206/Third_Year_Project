@@ -1,6 +1,12 @@
 use super::base_balancer::*;
-use super::policy_mct::{MctTicket, MctWorker, fmt_opt, mct_workers};
-use std::collections::HashMap;
+use super::decision::{
+    AcoCompleteDetail, AcoSelectDetail, AcoSiteScore, CompleteDecision, CompleteDetail,
+    SelectDecision, SelectDetail,
+};
+use super::policy_mct::{
+    FnPredictor, MctTicket, MctWorker, MctWorkerSnapshot, PredictWork, mct_workers,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 
 // Online Ant Colony: every request is one ant. Site j is drawn with probability
@@ -16,13 +22,21 @@ const EVAPORATION: f64 = 0.2; // tau = (1 - EVAPORATION) tau + EVAPORATION rewar
 const REWARD_MIN: f64 = 0.25;
 const REWARD_MAX: f64 = 4.0;
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct AcoTicket {
     mct: MctTicket, // cost added to the makespan + predicted work, as in MCT
     show: String,   // pheromone row to update
 }
 
-pub struct ACO<F> {
-    predict: F,
+/// Read-only snapshot of ACO's adaptive feedback state (worker EWMAs + pheromone table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcoStateSnapshot {
+    pub workers: Vec<MctWorkerSnapshot>,
+    pub pheromone: BTreeMap<String, Vec<f64>>,
+}
+
+pub struct ACO<P> {
+    predict: P,
     fallback: bool,
     state: Mutex<AcoState>,
 }
@@ -33,11 +47,8 @@ struct AcoState {
     rng: fastrand::Rng,
 }
 
-impl<F> ACO<F>
-where
-    F: Fn(&str, &OffloadSite) -> Option<f64> + Send + Sync,
-{
-    pub fn with_predict(offloads: &[OffloadSite], predict: F, fallback: bool, seed: u64) -> Self {
+impl<P: PredictWork> ACO<P> {
+    pub fn with_predictor(offloads: &[OffloadSite], predict: P, fallback: bool, seed: u64) -> Self {
         Self {
             predict,
             fallback,
@@ -49,30 +60,53 @@ where
         }
     }
 
+    /// Read-only snapshot of ACO's worker states and per-show pheromone table.
+    pub fn state_snapshot(&self) -> AcoStateSnapshot {
+        let state = self.lock();
+        AcoStateSnapshot {
+            workers: state.sites.iter().map(MctWorker::snapshot).collect(),
+            pheromone: state
+                .pheromone
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, AcoState> {
-        // A panic while holding the lock leaves the state itself consistent, so keep using it
+        // A panic while holding the lock leaves the state itself consistent, so keep using them
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-impl<F> LoadBalancerPolicy for ACO<F>
+impl<F> ACO<FnPredictor<F>>
 where
     F: Fn(&str, &OffloadSite) -> Option<f64> + Send + Sync,
 {
+    pub fn with_predict(offloads: &[OffloadSite], predict: F, fallback: bool, seed: u64) -> Self {
+        Self::with_predictor(offloads, FnPredictor(predict), fallback, seed)
+    }
+}
+
+impl<P: PredictWork> LoadBalancerPolicy for ACO<P> {
     type Ticket = AcoTicket;
 
-    // the site list alone can't make a predict function: build with ACO::with_predict and
-    // LoadBalancer::with_policy instead
+    // the site list alone can't make a predict function: build with ACO::with_predict /
+    // ACO::with_predictor and LoadBalancer::with_policy instead
     fn new(_offloads: &[OffloadSite]) -> Self {
         panic!("ACO needs a predict function, use ACO::with_predict + LoadBalancer::with_policy")
     }
 
-    fn select(&self, key: Option<&str>, workers: &[OffloadSite]) -> (usize, AcoTicket) {
+    fn select(&self, key: Option<&str>, workers: &[OffloadSite]) -> SelectOutcome<AcoTicket> {
         // predictions don't need the lock
-        let works: Option<Vec<f64>> =
-            key.and_then(|path| workers.iter().map(|w| (self.predict)(path, w)).collect());
+        let works: Option<Vec<f64>> = key.and_then(|path| {
+            workers
+                .iter()
+                .map(|w| self.predict.predict_work(path, w).work)
+                .collect()
+        });
         // before the lock: the panic only ends this request's task (smol catches it)
         if works.is_none() && !self.fallback {
             panic!(
@@ -91,7 +125,7 @@ where
         let tau = pheromone
             .entry(show.clone())
             .or_insert_with(|| vec![1.0; sites.len()]);
-        let mut log = Vec::new(); // site:finish/tau/p for the log
+        let mut scores = Vec::new();
 
         let (idx, work) = match works {
             Some(works) => {
@@ -109,13 +143,12 @@ where
                     })
                     .unwrap_or(sites.len() - 1);
                 for i in 0..sites.len() {
-                    log.push(format!(
-                        "{}:{:.1}/{:.2}/{:.2}",
-                        sites[i].id,
-                        sites[i].predict(works[i]),
-                        tau[i],
-                        weights[i] / total
-                    ));
+                    scores.push(AcoSiteScore {
+                        site: sites[i].id.clone(),
+                        finish_s: sites[i].predict(works[i]),
+                        tau: tau[i],
+                        prob: weights[i] / total,
+                    });
                 }
                 (idx, Some(works[idx]))
             }
@@ -134,63 +167,76 @@ where
         };
         sites[idx].add(cost);
         let pick = sites[idx].id.clone();
-        drop(state); // print outside the lock
+        drop(state);
 
-        println!(
-            "aco select path={} pick={pick} est/tau/p=[{}] cost={cost:.1} work={} fallback={}",
-            key.unwrap_or("-"),
-            log.join(" "),
-            fmt_opt(work, 1),
-            u8::from(work.is_none()),
-        );
+        let decision = SelectDecision {
+            worker_idx: idx,
+            path: key.map(str::to_string),
+            detail: SelectDetail::Aco(AcoSelectDetail {
+                pick,
+                scores,
+                cost_s: cost,
+                work_s: work,
+                fallback: work.is_none(),
+            }),
+        };
         let ticket = AcoTicket {
             mct: MctTicket { cost, work },
             show,
         };
-        (idx, ticket)
+        SelectOutcome {
+            worker_idx: idx,
+            ticket,
+            decision,
+        }
     }
 
-    fn complete(&self, worker_idx: usize, ticket: AcoTicket, feedback: Option<&TimesFeedback>) {
-        let line = {
-            let mut state = self.lock();
-            let AcoState {
-                sites, pheromone, ..
-            } = &mut *state;
-            let w = &mut sites[worker_idx];
-            // makespan, machine factor and network as in MCT
-            w.remove_update(&ticket.mct, feedback);
+    fn complete(
+        &self,
+        worker_idx: usize,
+        ticket: AcoTicket,
+        feedback: Option<&TimesFeedback>,
+    ) -> CompleteDecision {
+        let mut state = self.lock();
+        let AcoState {
+            sites, pheromone, ..
+        } = &mut *state;
+        let w = &mut sites[worker_idx];
+        // makespan, machine factor and network as in MCT
+        w.remove_update(&ticket.mct, feedback);
 
-            // pheromone: only with real timings for a known path (same rule as the factors)
-            let actual = feedback
-                .filter(|fb| fb.t_work > 0 && ticket.mct.work.is_some())
-                .map(|fb| (fb.t_asset + fb.t_work + fb.t_net) as f64 / 1000.0)
-                .filter(|&a| a > 0.0);
-            let reward = actual.map(|a| (ticket.mct.cost / a).clamp(REWARD_MIN, REWARD_MAX));
-            let tau = pheromone
-                .get_mut(&ticket.show)
-                .map(|row| &mut row[worker_idx]);
-            if let (Some(r), Some(t)) = (reward, tau) {
-                *t = (1.0 - EVAPORATION) * *t + EVAPORATION * r;
-            }
-            let tau_now = pheromone.get(&ticket.show).map(|row| row[worker_idx]);
-            format!(
-                "aco done   site={} show={} cost={:.1} actual={} reward={} tau={} f={:.3} n={:.3} makespan={:.1}",
-                w.id,
-                ticket.show,
-                ticket.mct.cost,
-                fmt_opt(actual, 2),
-                fmt_opt(reward, 2),
-                fmt_opt(tau_now, 3),
-                w.machine_f.get(),
-                w.network_f.get(),
-                w.makespan,
-            )
+        // pheromone: only with real timings for a known path (same rule as the factors)
+        let actual = feedback
+            .filter(|fb| fb.t_work > 0 && ticket.mct.work.is_some())
+            .map(|fb| (fb.t_asset + fb.t_work + fb.t_net) as f64 / 1000.0)
+            .filter(|&a| a > 0.0);
+        let reward = actual.map(|a| (ticket.mct.cost / a).clamp(REWARD_MIN, REWARD_MAX));
+        let tau = pheromone
+            .get_mut(&ticket.show)
+            .map(|row| &mut row[worker_idx]);
+        if let (Some(r), Some(t)) = (reward, tau) {
+            *t = (1.0 - EVAPORATION) * *t + EVAPORATION * r;
+        }
+        let tau_now = pheromone.get(&ticket.show).map(|row| row[worker_idx]);
+        let detail = AcoCompleteDetail {
+            site: w.id.clone(),
+            show: ticket.show,
+            cost_s: ticket.mct.cost,
+            actual_s: actual,
+            reward,
+            tau: tau_now,
+            machine_f: w.machine_f.get(),
+            network_f: w.network_f.get(),
+            makespan_s: w.makespan,
         };
-        println!("{line}");
+        CompleteDecision {
+            worker_idx,
+            detail: CompleteDetail::Aco(detail),
+        }
     }
 }
 
-pub type AcoLB<F> = LoadBalancer<ACO<F>>;
+pub type AcoLB<P> = LoadBalancer<ACO<P>>;
 
 // "/offload/show/<show>/..." -> "<show>" (pheromone row); "-" if there is no path or show
 fn show_of(key: Option<&str>) -> &str {
@@ -223,7 +269,9 @@ mod tests {
         ]
     }
 
-    fn aco(s: &[OffloadSite], seed: u64) -> ACO<fn(&str, &OffloadSite) -> Option<f64>> {
+    type TestPredict = FnPredictor<fn(&str, &OffloadSite) -> Option<f64>>;
+
+    fn aco(s: &[OffloadSite], seed: u64) -> ACO<TestPredict> {
         ACO::with_predict(s, work, true, seed)
     }
 
@@ -257,9 +305,9 @@ mod tests {
         let p = aco(&s, 1);
         let gpu = (0..1000)
             .filter(|_| {
-                let (i, t) = p.select(Some(PATH_A), &s);
-                p.complete(i, t, None); // back to idle, no learning
-                i == 0
+                let out = p.select(Some(PATH_A), &s);
+                p.complete(out.worker_idx, out.ticket, None); // back to idle, no learning
+                out.worker_idx == 0
             })
             .count();
         assert!((780..880).contains(&gpu), "gpu picked {gpu}/1000");
@@ -271,7 +319,7 @@ mod tests {
         let picks = |seed| {
             let p = aco(&s, seed);
             (0..20)
-                .map(|_| p.select(Some(PATH_A), &s).0)
+                .map(|_| p.select(Some(PATH_A), &s).worker_idx)
                 .collect::<Vec<_>>()
         };
         assert_eq!(picks(7), picks(7));
@@ -282,21 +330,31 @@ mod tests {
         let s = sites();
         let p = aco(&s, 3);
         // draw until show "a" lands on the cpu site, then report it 4x slower than predicted
-        let (i, t) = loop {
-            let (i, t) = p.select(Some(PATH_A), &s);
-            if i == 1 {
-                break (i, t);
+        let out = loop {
+            let out = p.select(Some(PATH_A), &s);
+            if out.worker_idx == 1 {
+                break out;
             }
-            p.complete(i, t, None);
+            p.complete(out.worker_idx, out.ticket, None);
         };
-        let cost = t.mct.cost; // 1.5 + 1.0 * 4 = 5.5 s predicted
+        let cost = out.ticket.mct.cost; // 1.5 + 1.0 * 4 = 5.5 s predicted
         assert!(approx(cost, 5.5));
-        p.complete(i, t, Some(&fb(0, 20_000, 2_000))); // actual 22 s -> reward 0.25
+        let done = p.complete(out.worker_idx, out.ticket, Some(&fb(0, 20_000, 2_000))); // actual 22 s -> reward 0.25
         let state = p.lock();
         let tau_a = &state.pheromone["a"];
         assert!(approx(tau_a[1], 0.8 * 1.0 + 0.2 * 0.25));
         assert!(approx(tau_a[0], 1.0)); // other site untouched
         assert!(!state.pheromone.contains_key("b")); // other show untouched (not seen yet)
+        match done.detail {
+            CompleteDetail::Aco(d) => {
+                assert_eq!(d.site, "om2");
+                assert_eq!(d.show, "a");
+                assert!(approx(d.actual_s.unwrap(), 22.0));
+                assert!(approx(d.reward.unwrap(), 0.25));
+                assert!(approx(d.tau.unwrap(), 0.85));
+            }
+            other => panic!("expected Aco complete detail, got {other:?}"),
+        }
     }
 
     #[test]
@@ -306,16 +364,16 @@ mod tests {
         p.lock().pheromone.insert("a".into(), vec![1.0, 0.25]);
         let cpu_a = (0..1000)
             .filter(|_| {
-                let (i, t) = p.select(Some(PATH_A), &s);
-                p.complete(i, t, None);
-                i == 1
+                let out = p.select(Some(PATH_A), &s);
+                p.complete(out.worker_idx, out.ticket, None);
+                out.worker_idx == 1
             })
             .count();
         let cpu_b = (0..1000)
             .filter(|_| {
-                let (i, t) = p.select(Some(PATH_B), &s);
-                p.complete(i, t, None);
-                i == 1
+                let out = p.select(Some(PATH_B), &s);
+                p.complete(out.worker_idx, out.ticket, None);
+                out.worker_idx == 1
             })
             .count();
         // show a: 0.25 * 5.5^-2 vs 2.5^-2 -> p(cpu) ~ 0.05; show b unchanged ~ 0.17
@@ -327,8 +385,8 @@ mod tests {
     fn test_aco_missing_timings_no_learning() {
         let s = sites();
         let p = aco(&s, 9);
-        let (i, t) = p.select(Some(PATH_A), &s);
-        p.complete(i, t, Some(&TimesFeedback::default()));
+        let out = p.select(Some(PATH_A), &s);
+        p.complete(out.worker_idx, out.ticket, Some(&TimesFeedback::default()));
         let state = p.lock();
         assert!(state.pheromone["a"].iter().all(|&t| approx(t, 1.0)));
         assert!(state.sites.iter().all(|w| approx(w.makespan, 0.0)));
@@ -346,9 +404,9 @@ mod tests {
     fn test_aco_complete_releases_backlog() {
         let s = sites();
         let p = aco(&s, 1);
-        let tickets: Vec<_> = (0..5).map(|_| p.select(Some(PATH_A), &s)).collect();
-        for (i, t) in tickets {
-            p.complete(i, t, None); // failed / dropped request: backlog freed, no learning
+        let outcomes: Vec<_> = (0..5).map(|_| p.select(Some(PATH_A), &s)).collect();
+        for out in outcomes {
+            p.complete(out.worker_idx, out.ticket, None); // failed / dropped request: backlog freed, no learning
         }
         let state = p.lock();
         assert!(

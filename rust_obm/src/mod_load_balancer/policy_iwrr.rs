@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use super::base_balancer as bb;
 use super::base_balancer::config::Render;
+use super::decision::{CompleteDecision, CompleteDetail, SelectDecision, SelectDetail};
 
 const fn get_weight(render: Render) -> usize {
     match render {
@@ -63,29 +64,51 @@ impl bb::LoadBalancerPolicy for InterleavedWeightedRR {
         }
     }
 
-    fn select(&self, _key: Option<&str>, workers: &[bb::OffloadSite]) -> (usize, ()) {
+    fn select(&self, key: Option<&str>, workers: &[bb::OffloadSite]) -> bb::SelectOutcome<()> {
         let num_workers = workers.len();
-        if num_workers == 0 || self.max_weight == 0 {
-            return (0, ());
-        }
+        let worker_idx = if num_workers == 0 || self.max_weight == 0 {
+            0
+        } else {
+            let mut state = self.state.lock().expect("mutex poisoned");
 
-        let mut state = self.state.lock().expect("mutex poisoned");
+            loop {
+                state.i = (state.i + 1) % num_workers;
 
-        loop {
-            state.i = (state.i + 1) % num_workers;
+                // When completing a full loop through all servers, decrease weight threshold
+                if state.i == 0 {
+                    state.cw = state.cw.saturating_sub(self.gcd);
+                    if state.cw == 0 {
+                        state.cw = self.max_weight;
+                    }
+                }
 
-            // When completing a full loop through all servers, decrease weight threshold
-            if state.i == 0 {
-                state.cw = state.cw.saturating_sub(self.gcd);
-                if state.cw == 0 {
-                    state.cw = self.max_weight;
+                // Check if current worker's weight is eligible for this threshold
+                if self.weights[state.i] >= state.cw {
+                    break state.i;
                 }
             }
+        };
 
-            // Check if current worker's weight is eligible for this threshold
-            if self.weights[state.i] >= state.cw {
-                return (state.i, ());
-            }
+        bb::SelectOutcome {
+            worker_idx,
+            ticket: (),
+            decision: SelectDecision {
+                worker_idx,
+                path: key.map(str::to_string),
+                detail: SelectDetail::Simple { policy: "iwrr" },
+            },
+        }
+    }
+
+    fn complete(
+        &self,
+        worker_idx: usize,
+        _ticket: (),
+        _feedback: Option<&bb::TimesFeedback>,
+    ) -> CompleteDecision {
+        CompleteDecision {
+            worker_idx,
+            detail: CompleteDetail::Simple { policy: "iwrr" },
         }
     }
 }

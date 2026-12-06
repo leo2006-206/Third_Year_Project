@@ -15,9 +15,12 @@ use rust_obm::mod_feature::{
 };
 use rust_obm::mod_load_balancer::base_balancer::{LoadBalancer, LoadBalancerPolicy};
 use rust_obm::mod_load_balancer::config::{Config, Decode, Encode, Render};
-use rust_obm::mod_load_balancer::policy_aco::ACO;
-use rust_obm::mod_load_balancer::policy_mct::MCT;
-use rust_obm::mod_load_balancer::{AcoLB, MctLB, OffloadSite};
+use rust_obm::mod_load_balancer::{
+    CompleteDecision, CompleteDetail, DEFAULT_ACO_SEED, OffloadSite, PolicyConfig, PolicyKind,
+    PolicyLB, SelectDecision, SelectDetail, build_policy,
+};
+
+pub use rust_obm::mod_load_balancer::CONST_WORK_S;
 
 use crate::lib_util as util;
 
@@ -115,7 +118,7 @@ pub fn aco_seed() -> u64 {
     std::env::var("OBM_ACO_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2026)
+        .unwrap_or(DEFAULT_ACO_SEED)
 }
 
 /// [Dishonest I/O] Loads the work lookup table from OBM_COST_LOOKUP
@@ -190,9 +193,7 @@ impl Psc {
 /// [Honest] Cost model prediction for any request path: plain / sub '<k>' / rebuild '<k>+<n>'
 /// (their own features.csv rows), else a one-pass pair '<k>*<n>' (full + one more encode).
 pub fn predict_any(predictor: &CostPredictor, path: &str, site: &OffloadSite) -> Option<f64> {
-    predictor
-        .predict(path, site)
-        .or_else(|| predictor.predict_pair(path, site))
+    predictor.predict_any(path, site)
 }
 
 /// What a coalescing leader hands its followers: the segment body (status 200 only), shared
@@ -203,10 +204,7 @@ impl<P: LoadBalancerPolicy> ServerState<P> {
     /// [Dishonest I/O] Wraps `balancer` and loads every feature from its env vars, printing
     /// what is on.
     pub fn new(balancer: LoadBalancer<P>) -> io::Result<Self> {
-        println!(
-            "Load balancer type = {}",
-            std::any::type_name_of_val(&balancer)
-        );
+        println!("Load balancer type = {}", balancer.type_name());
         let segment_cache = segment_cache_loader()?;
         match &segment_cache {
             Some(cache) => println!("Segment cache ON: {}", cache.describe()),
@@ -349,9 +347,8 @@ pub fn psc_loader() -> io::Result<Option<Psc>> {
     if !heavy_s.is_finite() || heavy_s <= 0.0 {
         return Err(invalid(format!("OBM_PSC_HEAVY_S={heavy_s}: expected > 0")));
     }
-    let step_s = util::env_parse::<f64>("OBM_PSC_STEP_S")?.ok_or_else(|| {
-        invalid("OBM_PSC_MIB is set: OBM_PSC_STEP_S is required (e.g. 1)".into())
-    })?;
+    let step_s = util::env_parse::<f64>("OBM_PSC_STEP_S")?
+        .ok_or_else(|| invalid("OBM_PSC_MIB is set: OBM_PSC_STEP_S is required (e.g. 1)".into()))?;
     if !step_s.is_finite() || step_s <= 0.0 {
         return Err(invalid(format!("OBM_PSC_STEP_S={step_s}: expected > 0")));
     }
@@ -405,13 +402,8 @@ fn env_switch(name: &str) -> io::Result<bool> {
     }
 }
 
-// ---- Load balancer builders: one per policy that needs more than `new`. Each returns one
-// concrete type (MCT / ACO hold a closure, so the type can't be written: `impl` hides it), so
-// the policy `match` stays in main_server and every arm calls `serve` with its own type.
-
-/// Work time (s) for the _const policies: mean over the v3 replays (stat/old_nonfifo/run_a*_c1,
-/// run_a*_c2_p75, 4027 ok requests), weighted by how often each request really arrives
-pub const CONST_WORK_S: f64 = 5.59;
+// ---- Load balancer env / path IO and decision log formatting (pure policy builders live in
+// rust_obm::mod_load_balancer::builder).
 
 /// [Dishonest I/O] OBM_MCT_FALLBACK=1 turns on the ESCE fallback (mct / aco); default off = the
 /// pure policy for the experiments
@@ -423,85 +415,199 @@ fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
 
+// "-" for a missing value in the log
+fn fmt_opt(v: Option<f64>, digits: usize) -> String {
+    v.map_or_else(|| "-".to_string(), |v| format!("{v:.digits$}"))
+}
+
+/// [Honest] Startup banner line printed by main_server for the chosen policy config (None for
+/// policies that log no startup banner: rr, iwrr, esce, throttled, throttled2).
+pub fn format_policy_startup(config: &PolicyConfig) -> Option<String> {
+    match config.kind {
+        PolicyKind::Rr
+        | PolicyKind::Iwrr
+        | PolicyKind::Esce
+        | PolicyKind::Throttled
+        | PolicyKind::Throttled2 => None,
+        PolicyKind::Mct => Some(format!(
+            "MCT: {} paths, fallback {}",
+            config.cost_model.as_ref()?.len(),
+            on_off(config.fallback)
+        )),
+        PolicyKind::MctLookup => Some(format!(
+            "MCT: lookup {} (config, path) rows, cost model {} paths for the rest",
+            config.cost_lookup.as_ref()?.len(),
+            config.cost_model.as_ref()?.len()
+        )),
+        PolicyKind::MctConst => Some(format!("MCT: constant work {} s", config.const_work_s)),
+        PolicyKind::MctConstFlat => Some(format!(
+            "MCT: constant work {} s, flat prior (factor 1.0, network 1.0 s)",
+            config.const_work_s
+        )),
+        PolicyKind::Aco => Some(format!(
+            "ACO: {} paths, fallback {}, seed {}",
+            config.cost_model.as_ref()?.len(),
+            on_off(config.fallback),
+            config.aco_seed
+        )),
+        PolicyKind::AcoConst => Some(format!(
+            "ACO: constant work {} s, seed {}",
+            config.const_work_s, config.aco_seed
+        )),
+    }
+}
+
+/// [Honest] Formats a policy's `select` decision into today's exact main-server log lines
+/// (empty for policies that log no per-request decisions).
+pub fn format_select_log(decision: &SelectDecision) -> Vec<String> {
+    let path = decision.path.as_deref().unwrap_or("-");
+    match &decision.detail {
+        SelectDetail::Simple { .. } => Vec::new(),
+        SelectDetail::Mct(d) => {
+            let mut lines = Vec::with_capacity(d.lookup_misses.len() + 1);
+            for site in &d.lookup_misses {
+                lines.push(format!("mct_lookup miss site={site} path={path}"));
+            }
+            let est = d
+                .estimates
+                .iter()
+                .map(|e| format!("{}:{:.1}", e.site, e.finish_s))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!(
+                "mct select path={path} pick={} est=[{est}] cost={:.1} work={} fallback={}",
+                d.pick,
+                d.cost_s,
+                fmt_opt(d.work_s, 1),
+                u8::from(d.fallback),
+            ));
+            lines
+        }
+        SelectDetail::Aco(d) => {
+            let scores = d
+                .scores
+                .iter()
+                .map(|s| format!("{}:{:.1}/{:.2}/{:.2}", s.site, s.finish_s, s.tau, s.prob))
+                .collect::<Vec<_>>()
+                .join(" ");
+            vec![format!(
+                "aco select path={path} pick={} est/tau/p=[{scores}] cost={:.1} work={} fallback={}",
+                d.pick,
+                d.cost_s,
+                fmt_opt(d.work_s, 1),
+                u8::from(d.fallback),
+            )]
+        }
+    }
+}
+
+/// [Honest] Formats a policy's `complete` decision into today's exact main-server log line
+/// (None for policies that log no per-request decisions).
+pub fn format_complete_log(decision: &CompleteDecision) -> Option<String> {
+    match &decision.detail {
+        CompleteDetail::Simple { .. } => None,
+        CompleteDetail::Mct(d) => Some(format!(
+            "mct done   site={} cost={:.1} work={} t_work={} t_net={} ratio={} f={:.3} n={:.3} makespan={:.1}",
+            d.site,
+            d.cost_s,
+            fmt_opt(d.work_s, 1),
+            fmt_opt(d.t_work_s, 2),
+            fmt_opt(d.t_net_s, 2),
+            fmt_opt(d.ratio, 2),
+            d.machine_f,
+            d.network_f,
+            d.makespan_s,
+        )),
+        CompleteDetail::Aco(d) => Some(format!(
+            "aco done   site={} show={} cost={:.1} actual={} reward={} tau={} f={:.3} n={:.3} makespan={:.1}",
+            d.site,
+            d.show,
+            d.cost_s,
+            fmt_opt(d.actual_s, 2),
+            fmt_opt(d.reward, 2),
+            fmt_opt(d.tau, 3),
+            d.machine_f,
+            d.network_f,
+            d.makespan_s,
+        )),
+    }
+}
+
+/// [Dishonest I/O] Prints today's exact main-server log lines for a `select` decision.
+pub fn log_select_decision(decision: &SelectDecision) {
+    for line in format_select_log(decision) {
+        println!("{line}");
+    }
+}
+
+/// [Dishonest I/O] Prints today's exact main-server log line for a `complete` decision.
+pub fn log_complete_decision(decision: &CompleteDecision) {
+    if let Some(line) = format_complete_log(decision) {
+        println!("{line}");
+    }
+}
+
+/// [Dishonest I/O] Loads env vars and data tables for `kind` into a plain-data [`PolicyConfig`].
+pub fn load_policy_config(kind: PolicyKind) -> io::Result<PolicyConfig> {
+    let mut cfg = PolicyConfig::new(kind);
+    if kind.needs_cost_lookup() {
+        cfg = cfg.with_cost_lookup(load_cost_lookup()?);
+    }
+    if kind.needs_cost_model() {
+        cfg = cfg.with_cost_model(load_cost_model()?);
+    }
+    if kind.uses_fallback() {
+        cfg = cfg.with_fallback(mct_fallback());
+    }
+    if kind.uses_aco_seed() {
+        cfg = cfg.with_aco_seed(aco_seed());
+    }
+    Ok(cfg)
+}
+
+/// [Dishonest I/O] Loads the env / file config for `kind`, prints its startup banner, and builds
+/// the load balancer through `rust_obm`'s pure [`build_policy`] core.
+pub fn build_balancer(kind: PolicyKind, sites: Vec<OffloadSite>) -> io::Result<PolicyLB> {
+    let cfg = load_policy_config(kind)?;
+    if let Some(line) = format_policy_startup(&cfg) {
+        println!("{line}");
+    }
+    build_policy(sites, cfg).map_err(io::Error::other)
+}
+
 /// [Dishonest I/O] mct: MCT with the cost model (load_cost_model)
-pub fn mct_balancer(sites: Vec<OffloadSite>) -> io::Result<LoadBalancer<impl LoadBalancerPolicy>> {
-    let predictor = load_cost_model()?;
-    let fallback = mct_fallback();
-    println!(
-        "MCT: {} paths, fallback {}",
-        predictor.len(),
-        on_off(fallback)
-    );
-    // predict_any: PSC pair / rebuild jobs are priced too
-    let predict = move |path: &str, site: &OffloadSite| predict_any(&predictor, path, site);
-    let mct = MCT::with_predict(&sites, predict, fallback);
-    Ok(MctLB::with_policy(sites, mct))
+pub fn mct_balancer(sites: Vec<OffloadSite>) -> io::Result<PolicyLB> {
+    build_balancer(PolicyKind::Mct, sites)
 }
 
 /// [Dishonest I/O] mct_lookup: MCT with measured work per (site config, path) from the replay
 /// runs (load_cost_lookup); a pair never measured falls back to the cost model (logged as
 /// "mct_lookup miss")
-pub fn mct_lookup_balancer(
-    sites: Vec<OffloadSite>,
-) -> io::Result<LoadBalancer<impl LoadBalancerPolicy>> {
-    let lookup = load_cost_lookup()?;
-    let predictor = load_cost_model()?;
-    println!(
-        "MCT: lookup {} (config, path) rows, cost model {} paths for the rest",
-        lookup.len(),
-        predictor.len()
-    );
-    let predict = move |path: &str, site: &OffloadSite| {
-        lookup.predict(path, site).or_else(|| {
-            println!("mct_lookup miss site={} path={path}", site.name);
-            predict_any(&predictor, path, site)
-        })
-    };
-    let mct = MCT::with_predict(&sites, predict, false);
-    Ok(MctLB::with_policy(sites, mct))
+pub fn mct_lookup_balancer(sites: Vec<OffloadSite>) -> io::Result<PolicyLB> {
+    build_balancer(PolicyKind::MctLookup, sites)
 }
 
 /// mct_const: same work for every path and site, MCT without the cost model (ablation)
-pub fn mct_const_balancer(sites: Vec<OffloadSite>) -> LoadBalancer<impl LoadBalancerPolicy> {
-    let const_predict = |_: &str, _: &OffloadSite| Some(CONST_WORK_S);
-    println!("MCT: constant work {CONST_WORK_S} s");
-    let mct = MCT::with_predict(&sites, const_predict, false);
-    MctLB::with_policy(sites, mct)
+pub fn mct_const_balancer(sites: Vec<OffloadSite>) -> PolicyLB {
+    build_balancer(PolicyKind::MctConst, sites).expect("sites must not be empty")
 }
 
 /// mct_const_flat: mct_const without the om / rs priors (every site starts at factor 1.0,
 /// network 1.0 s)
-pub fn mct_const_flat_balancer(sites: Vec<OffloadSite>) -> LoadBalancer<impl LoadBalancerPolicy> {
-    let const_predict = |_: &str, _: &OffloadSite| Some(CONST_WORK_S);
-    println!("MCT: constant work {CONST_WORK_S} s, flat prior (factor 1.0, network 1.0 s)");
-    let mct = MCT::with_prior(&sites, const_predict, false, Some((1.0, 1.0)));
-    MctLB::with_policy(sites, mct)
+pub fn mct_const_flat_balancer(sites: Vec<OffloadSite>) -> PolicyLB {
+    build_balancer(PolicyKind::MctConstFlat, sites).expect("sites must not be empty")
 }
 
 /// [Dishonest I/O] aco: ACO with the cost model, same fallback switch as mct, seed from
 /// OBM_ACO_SEED
-pub fn aco_balancer(sites: Vec<OffloadSite>) -> io::Result<LoadBalancer<impl LoadBalancerPolicy>> {
-    let predictor = load_cost_model()?;
-    let fallback = mct_fallback();
-    let seed = aco_seed();
-    println!(
-        "ACO: {} paths, fallback {}, seed {seed}",
-        predictor.len(),
-        on_off(fallback)
-    );
-    let predict = move |path: &str, site: &OffloadSite| predict_any(&predictor, path, site);
-    let aco = ACO::with_predict(&sites, predict, fallback, seed);
-    Ok(AcoLB::with_policy(sites, aco))
+pub fn aco_balancer(sites: Vec<OffloadSite>) -> io::Result<PolicyLB> {
+    build_balancer(PolicyKind::Aco, sites)
 }
 
 /// [Dishonest I/O] aco_const: same work for every path and site, the pheromone has to learn
 /// the sizes
-pub fn aco_const_balancer(sites: Vec<OffloadSite>) -> LoadBalancer<impl LoadBalancerPolicy> {
-    let const_predict = |_: &str, _: &OffloadSite| Some(CONST_WORK_S);
-    let seed = aco_seed();
-    println!("ACO: constant work {CONST_WORK_S} s, seed {seed}");
-    let aco = ACO::with_predict(&sites, const_predict, false, seed);
-    AcoLB::with_policy(sites, aco)
+pub fn aco_const_balancer(sites: Vec<OffloadSite>) -> PolicyLB {
+    build_balancer(PolicyKind::AcoConst, sites).expect("sites must not be empty")
 }
 
 #[cfg(test)]

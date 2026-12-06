@@ -1,4 +1,5 @@
 use super::base_balancer::*;
+use super::decision::{CompleteDecision, CompleteDetail, SelectDecision, SelectDetail};
 use std::sync::{Mutex, MutexGuard};
 
 // Equally Spread Current Execution: send to the site with the fewest requests in flight
@@ -14,6 +15,11 @@ impl ESCE {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Snapshot of current in-flight counts per site.
+    pub fn in_flight(&self) -> Vec<usize> {
+        self.lock().clone()
+    }
 }
 
 impl LoadBalancerPolicy for ESCE {
@@ -23,16 +29,33 @@ impl LoadBalancerPolicy for ESCE {
             job_vec: Mutex::new(vec![0; offloads.len()]),
         }
     }
-    fn select(&self, _key: Option<&str>, _workers: &[OffloadSite]) -> (usize, ()) {
+    fn select(&self, key: Option<&str>, _workers: &[OffloadSite]) -> SelectOutcome<()> {
         let mut vec = self.lock();
         let index = (0..vec.len()).min_by_key(|&i| vec[i]).unwrap();
         vec[index] += 1;
-        (index, ())
+        SelectOutcome {
+            worker_idx: index,
+            ticket: (),
+            decision: SelectDecision {
+                worker_idx: index,
+                path: key.map(str::to_string),
+                detail: SelectDetail::Simple { policy: "esce" },
+            },
+        }
     }
-    fn complete(&self, worker_idx: usize, _ticket: (), _feedback: Option<&TimesFeedback>) {
+    fn complete(
+        &self,
+        worker_idx: usize,
+        _ticket: (),
+        _feedback: Option<&TimesFeedback>,
+    ) -> CompleteDecision {
         let mut vec = self.lock();
         // saturating: an unmatched complete must not wrap the count to usize::MAX
         vec[worker_idx] = vec[worker_idx].saturating_sub(1);
+        CompleteDecision {
+            worker_idx,
+            detail: CompleteDetail::Simple { policy: "esce" },
+        }
     }
 }
 pub type EsceLB = LoadBalancer<ESCE>;
@@ -53,13 +76,13 @@ mod tests {
     fn test_esce_least_in_flight() {
         let s = sites(3);
         let p = ESCE::new(&s);
-        assert_eq!(p.select(None, &s).0, 0);
-        assert_eq!(p.select(None, &s).0, 1);
+        assert_eq!(p.select(None, &s).worker_idx, 0);
+        assert_eq!(p.select(None, &s).worker_idx, 1);
         p.complete(0, (), None);
         // site 0 is free again, site 1 has a job, site 2 is free: lowest free index wins
-        assert_eq!(p.select(None, &s).0, 0);
-        assert_eq!(p.select(None, &s).0, 2);
-        assert_eq!(p.select(None, &s).0, 0); // all at 1 -> lowest index
+        assert_eq!(p.select(None, &s).worker_idx, 0);
+        assert_eq!(p.select(None, &s).worker_idx, 2);
+        assert_eq!(p.select(None, &s).worker_idx, 0); // all at 1 -> lowest index
     }
 
     #[test]
@@ -67,8 +90,8 @@ mod tests {
         let s = sites(2);
         let p = ESCE::new(&s);
         p.complete(1, (), None); // unmatched complete
-        assert_eq!(p.select(None, &s).0, 0);
-        assert_eq!(p.select(None, &s).0, 1);
+        assert_eq!(p.select(None, &s).worker_idx, 0);
+        assert_eq!(p.select(None, &s).worker_idx, 1);
     }
 
     #[test]
