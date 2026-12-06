@@ -1,0 +1,122 @@
+[run]
+bin = "trace"
+last_arrival_ms = "599979"
+requests = "365"
+run_csv = "stat/calib1/load1.0/run_a1.2_c1/mct_none_1.csv"
+setting_file = "sim/setting/calib1_load1.0.toml"
+setup_file = "sim/setup/mct_none.toml"
+skipped = "0"
+status_200 = "365"
+status_504 = "0"
+u_clipped = "5"
+
+[seeds]
+asset = "0x6830d90c9835546c"
+body = "0xbdae5e5393f4e900"
+client = "0x01d15ccc5d662313"
+lb = "0x51a820c89e0e8c0e"
+master = "1"
+u = "0x529a59dc8ff58023"
+work = "0xe31130c35dd66031"
+
+[setup]
+lb = "mct"
+features = "none"
+segment_cache_mib = 0
+asset_cache_mib = 0
+bin_cache_lower_mib = 0
+bin_cache_upper_mib = 0
+coalesce = 0
+prefetch = 0
+psc_mib = 0
+mct_fallback = 0
+
+[setting]
+name = "calib1_load1.0"
+profile = "testbed"
+beta = 0.0
+log_level = "requests"
+
+[setting.legs]
+req = 1.0
+head = 1.09
+
+[setting.timeouts]
+
+[setting.models.asset]
+kind = "trace"
+
+[setting.models.work]
+kind = "trace"
+
+[setting.models.u]
+kind = "trace"
+
+[setting.models.body]
+kind = "trace"
+
+[[setting.site]]
+name = "om1"
+host = "om"
+addr = "obm-offload-om1:7010"
+rtt_ms = 30.0
+decode = "gpu"
+render = "gpu"
+encode = "cpu"
+cpus = 4
+machine = "om"
+
+[[setting.site]]
+name = "om2"
+host = "om"
+addr = "obm-offload-om2:7020"
+rtt_ms = 30.0
+decode = "gpu"
+render = "llvmpipe"
+encode = "cpu"
+cpus = 8
+machine = "om"
+
+[[setting.site]]
+name = "om3"
+host = "om"
+addr = "obm-offload-om3:7030"
+rtt_ms = 30.0
+decode = "gpu"
+render = "cpu"
+encode = "cpu"
+cpus = 2
+machine = "om"
+
+[[setting.site]]
+name = "rs1"
+host = "rs"
+addr = "10.10.0.2:7010"
+rtt_ms = 60.0
+decode = "gpu"
+render = "gpu"
+encode = "cpu"
+cpus = 4
+machine = "rs"
+
+[[setting.site]]
+name = "rs2"
+host = "rs"
+addr = "10.10.0.2:7020"
+rtt_ms = 60.0
+decode = "gpu"
+render = "llvmpipe"
+encode = "cpu"
+cpus = 8
+machine = "rs"
+
+[[setting.site]]
+name = "rs3"
+host = "rs"
+addr = "10.10.0.2:7030"
+rtt_ms = 60.0
+decode = "gpu"
+render = "cpu"
+encode = "cpu"
+cpus = 2
+machine = "rs"

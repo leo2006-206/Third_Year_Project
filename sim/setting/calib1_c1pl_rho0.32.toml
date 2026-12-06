@@ -1,0 +1,32 @@
+# from stat/calib1/c1pl_rho0.32/run_a1.2_c1/mct_none_1_main.log (real2sim.py); legs / U per calib.md TURNAROUND GAP; beta OFF for trace replay
+name = "calib1_c1pl_rho0.32"
+profile = "testbed"
+beta = 0.0
+log_level = "requests"
+
+[legs]
+req = 1.0
+head = 1.09
+
+[[site]]  # netem jitter 3.0 ms (not modelled)
+name = "om1"
+host = "om"
+addr = "obm-offload-om1:7010"
+rtt_ms = 30.0
+decode = "gpu"
+render = "gpu"
+encode = "cpu"
+cpus = 4
+machine = "om"
+
+[[site]]  # netem jitter 6.0 ms (not modelled)
+name = "rs1"
+host = "rs"
+addr = "10.10.0.2:7010"
+rtt_ms = 60.0
+decode = "gpu"
+render = "gpu"
+encode = "cpu"
+cpus = 4
+machine = "rs"
+

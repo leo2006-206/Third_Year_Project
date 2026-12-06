@@ -1,0 +1,3 @@
+# from stat/calib1/swap/run_a1.2_c1/mct_none_1.csv (real2sim.py)
+lb = "mct"
+features = "none"

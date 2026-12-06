@@ -10,8 +10,22 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Simulated time in milliseconds.
+/// Simulated time in MICROSECONDS (D158 Q10: co-location rescheduling and ~4 ms cache
+/// hits must not build up ms rounding error).
 pub type Time = u64;
+
+/// One millisecond in `Time` units.
+pub const MS: Time = 1_000;
+
+/// Milliseconds (may be fractional) -> `Time`, rounded to the nearest microsecond.
+pub fn from_ms(ms: f64) -> Time {
+    (ms * MS as f64).round().max(0.0) as Time
+}
+
+/// `Time` -> milliseconds as f64.
+pub fn to_ms(t: Time) -> f64 {
+    t as f64 / MS as f64
+}
 
 /// One entry of the event queue: when, a tie-break counter, and the model's event.
 struct Scheduled<E> {
@@ -65,13 +79,12 @@ impl<E> Sim<E> {
         self.now
     }
 
-    /// Number of events still waiting (used by tests now, by the OBM model later).
-    #[allow(dead_code)]
+    /// Number of events still waiting.
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
 
-    /// Schedule `event` to happen `delay` ms after now.
+    /// Schedule `event` to happen `delay` (microseconds) after now.
     pub fn schedule(&mut self, delay: Time, event: E) {
         self.schedule_at(self.now + delay, event);
     }
@@ -96,6 +109,18 @@ impl<E> Sim<E> {
         let s = self.queue.pop()?;
         self.now = s.at;
         Some(s.event)
+    }
+
+    /// Handle at most ONE event (if the earliest is not later than `until`).
+    /// Returns whether an event was handled. Lets a model own the loop.
+    pub fn run_one<F: FnOnce(&mut Sim<E>, E)>(&mut self, until: Time, handle: F) -> bool {
+        if self.queue.peek().is_some_and(|s| s.at <= until) {
+            let ev = self.pop().expect("peeked");
+            handle(self, ev);
+            true
+        } else {
+            false
+        }
     }
 
     /// Process events in time order until the queue is empty or the next event is
