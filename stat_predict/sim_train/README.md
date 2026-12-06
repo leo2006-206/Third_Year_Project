@@ -1,0 +1,72 @@
+# `stat_predict/sim_train`: `rust_sim` v1 truth-model training & export
+
+Trains the **truth** work and mechanistic network models used by `rust_sim` and exports them to
+`sim/model/`. Reuses `stat_predict/features.py` and `stat_predict/model.py` without modifying any
+existing `stat_predict` files (so the load balancers' belief model in `stat_predict/coef.csv` stays
+untouched; D154 Q17, D161 Q25).
+
+## How to rerun
+
+From the repository root (or a git worktree — `--stat-root` auto-detects the main checkout's `stat/`
+when site `*.log` files are absent in a worktree):
+
+```bash
+# 1. Train all models, export sim/model/*, write sim/model/report.txt + QQ plot
+python3 stat_predict/sim_train/train.py
+
+# Optional explicit paths:
+python3 stat_predict/sim_train/train.py \
+    --stat-root /path/to/stat \
+    --out-dir sim/model \
+    --qq-out temp/figs/sim_train_qq.png
+
+# 2. Regenerate the hold-out QQ plot from exported sim/model/ files (prints CLI quantile table)
+python3 stat_predict/sim_train/qq_plot.py --model-dir sim/model --out temp/figs/sim_train_qq.png
+
+# 3. Run unit + Seam S4 export contract tests
+python3 -m unittest discover -s stat_predict/sim_train -p 'test_*.py' -v
+```
+
+Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`; standard library
+`tomllib`, `unittest`). Memory stays bounded by streaming run CSVs and site logs one file at a time.
+
+## Data scope & split (D159 Q17)
+
+- **Included datasets**: `stat/sitefix`, `stat/sitefix_rho0.6`, `stat/calib1`, `stat/long3600`,
+  `stat/load1.2`, `stat/load1.6`.
+- **Excluded**: `stat/pre-sitefix`, `stat/old_nonfifo`, `stat/timings`, plot summary CSVs
+  (`feature_plot/`, `mfeature_plot/`), bad-run files (`*_e.csv`), and non-site / non-200 rows.
+- **PSC exclusion for work**: PSC runs (`*PSC*.csv`) are skipped in work training because PSC
+  rewrites paths (`<k>*<n>` create / `<k>+<n>` rebuild) on the wire while the CSV logs the original
+  full path.
+- **Core-count cells**: In `calib1/llvm`, port `7020` (8-core) feeds the standard `llvm` tier;
+  `7010` (4-core) and `7030` (2-core, which suffers encode thread contention) are separated out so
+  they do not distort the 8-core `render|llvmpipe` and `encode|llvmpipe+cpu` fits.
+- **Hold-out**: seeds `2042–2045` (`seed2042..seed2045`) and `calib1/s2049`. All work and network
+  parameters are fitted strictly on the non-hold-out training split.
+
+## Modules
+
+| File | Purpose |
+|---|---|
+| `data.py` | Bounded-memory run discovery, train/hold-out classification, `k_eff` co-location overlap (`coloc_fit.py` method), feature lookup (`stat_predict/features.py` + `features.csv`) |
+| `work_model.py` | Joint fit of scalar co-location `beta`, per-`(machine, stage, backend)` factors, and per-`(stage, backend)` NNLS models (`a + sum beta x`, `seg_frac` scale, IRLS `1/yhat` relative-error weighting); empirical residual quantile table + lognormal fallback for thin tiers (`n < 200`) |
+| `network_model.py` | Streaming `[ASSET]` site-log parser for per-path file lists + `resp_bytes`; mechanistic fits on non-hold-out `mct_none` rows for asset `(e0, R, W)`, legs (`~2.10 RTT`), body `(a0, a_rtt, b0, b_rtt)`, and empirical `U` quantile table by RTT |
+| `report.py` | Hold-out distribution report (`sim/model/report.txt`): per-tier work `mean/p50/p90/p99`, subset breakdown (`s2049`, `seed2042_c1`, `seed2042_c2`), network hold-out errors |
+| `qq_plot.py` | 3-panel hold-out QQ figure (`gpu`, `llvm`, `cpu`) following `kb/project/plot.md` (CLI quantile table on stdout + PNG) |
+| `train.py` | End-to-end CLI entry point |
+| `test_sim_train.py` | Synthetic known-answer unit tests (`k_eff`, joint work recovery, mechanistic network recovery, log parser, split hygiene) + Seam S4 exported artifact schema/contract tests |
+
+## Exported artifacts in `sim/model/`
+
+| File | Schema / contents |
+|---|---|
+| `work_coef.csv` | `stage,backend,a,<11 features>` — identical schema to `stat_predict/coef.csv` (`decode\|cpu` added from `calib1/cpudec`) |
+| `factor.csv` | `machine,stage,backend,factor` — hardware speed factors (`om = 1.0`, per-`(stage, backend)` `rs/om`) |
+| `work_params.toml` | `[coloc] beta` and training metadata (`ref_machine`, `weight_mode`, `train_log_rmse`) |
+| `residual.csv` | `tier,mode,q,ratio,mu_log,sigma_log,n` — 1001 empirical quantile knots (`q in [0, 1]`) for thick tiers (`gpu`, `llvm`, `cpu`) and `lognormal` fallback for thin tiers (`cpudec_*`) |
+| `asset_paths.csv` | `path,n_small,small_bytes,n_video,video_bytes,resp_bytes` — per-path asset summary + median response bytes (959 paths; 100% of all stat paths) |
+| `asset_files.csv` | `path_idx,resource,bytes` — compact per-file fetch list (`path_idx` = 0-based row in `asset_paths.csv`) for Alfu asset-cache simulation |
+| `network.toml` | `[asset]` (`e0_ms`, `r_rtt`, `w_mb_per_rtt`, `sigma_log`), `[legs]` (`req_rtt`, `head_rtt`, `total_rtt`), `[body]` (`a0_ms`, `a_rtt`, `b0_ms_per_mb`, `b_rtt_per_mb`) |
+| `u_table.csv` | `rtt_ms,q,u_ms,n` — 1001 empirical quantile knots per RTT (`0, 10, 30, 60, 100, 200` ms) of `U = max(0, net_ms - total_rtt * RTT)` |
+| `report.txt` | Full training summary and hold-out validation report |

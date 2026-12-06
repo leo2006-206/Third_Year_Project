@@ -1,0 +1,108 @@
+rust_sim v1 Truth Model Training & Hold-Out Report (Seam S4)
+========================================================================
+
+1. Dataset & Split Summary
+------------------------------------------------------------------------
+Total work rows loaded (non-PSC, status=200, site): 119055
+  Train rows (fitted):   70076  (excl. calib1/llvm 4c & 2c core-count cells)
+  Hold-out rows:         48807  (seeds 2042-2045 + calib1/s2049)
+split           holdout  train
+dataset                       
+calib1             1663   7541
+load1.2            4252   4743
+load1.6            5395   5862
+long3600              0  14689
+sitefix           31612  31538
+sitefix_rho0.6     5885   5875
+
+2. Work Model Parameters (Joint Co-Location + Per-(Machine, Stage, Backend) Factors)
+------------------------------------------------------------------------
+Weight mode:             irls (relative-error NNLS, unbiased 1/yhat weights)
+Reference machine:       om (factor = 1.0)
+Joint co-location beta:  0.1154 per co-busy same-host site
+Train log-RMSE (work):   0.1190
+
+Machine factors (rs / om):
+  rs    decode | cpu            = 0.8722
+  rs    decode | gpu            = 0.7132
+  rs    encode | cpu+cpu        = 0.7954
+  rs    encode | gpu+cpu        = 0.8094
+  rs    encode | llvmpipe+cpu   = 0.7867
+  rs    render | cpu            = 0.8498
+  rs    render | gpu            = 0.8537
+  rs    render | llvmpipe       = 0.7045
+
+Stage NNLS coefficients (seconds per full 10 s segment on reference machine om):
+  decode|cpu          : a=0.0148  dec_mpix=0.3442  dec_mbps=0.3107
+  decode|gpu          : a=0.0149  n_video=0.1449  dec_mpix=0.4264  dec_mbps=0.0267
+  encode|cpu+cpu      : a=0.7401  video_frac=0.7902
+  encode|gpu+cpu      : a=1.4191  video_frac=0.4686
+  encode|llvmpipe+cpu : a=1.2676  video_frac=0.2136
+  render|cpu          : a=4.3754  n_layers=1.4443  scaled_frac=5.0049  chroma_frac=15.9251
+  render|gpu          : a=0.1135  scaled_frac=0.0782  chroma_frac=4.4978  alpha_frac=1.3109  n_reframe=0.0007
+  render|llvmpipe     : a=0.5691  n_layers=0.1790  disp_frac=0.1670  anim_frac=0.0765  scaled_frac=0.1977  chroma_frac=4.7079  alpha_frac=1.0943  n_reframe=0.1805
+
+3. Work Residual Table Summary (measured / predicted, train split)
+------------------------------------------------------------------------
+tier           mode            n    med    p10    p90    p99  sig_tot   sig_in  sig_bet
+cpu            empirical    3905  0.977  0.840  1.206  1.353    0.139    0.067    0.139
+cpudec_cpu     lognormal      45  0.927  0.825  1.128  1.187    0.118    0.012    0.120
+cpudec_gpu     lognormal     136  1.041  0.951  1.103  1.240    0.080    0.018    0.074
+cpudec_llvm    lognormal     119  0.973  0.882  1.051  1.108    0.069    0.022    0.068
+gpu            empirical   51124  0.997  0.890  1.184  1.536    0.127    0.066    0.108
+llvm           empirical   14747  0.999  0.916  1.105  1.228    0.075    0.062    0.057
+
+4. Hold-Out Work Distribution per Tier (obs vs model, 50x MC draws, units: seconds)
+------------------------------------------------------------------------
+tier        n | obs mean/p50/p90/p99 (s)    | mod mean/p50/p90/p99 (s)    | err mean/p50/p90/p99      
+gpu     36544 |  4.00 /  3.52 /  6.85 /  8.49 |  4.06 /  3.31 /  7.43 / 10.08 |  +1.5% /  -6.2% /  +8.5% / +18.7%
+llvm     9709 |  5.01 /  4.36 /  8.22 / 10.91 |  5.03 /  4.31 /  8.30 / 12.03 |  +0.6% /  -1.0% /  +1.0% / +10.3%
+cpu      2554 | 13.89 / 11.49 / 23.88 / 39.41 | 13.85 / 11.73 / 22.36 / 41.43 |  -0.3% /  +2.1% /  -6.3% /  +5.1%
+
+Diagnostic — deterministic pred_only (before empirical residual resampling):
+  gpu   : pred_only err mean/p50/p90/p99 =  -0.8% /  -7.3% /  +5.4% /  +5.3%
+  llvm  : pred_only err mean/p50/p90/p99 =  -0.1% /  -2.5% /  -1.4% /  +6.2%
+  cpu   : pred_only err mean/p50/p90/p99 =  -0.7% /  +2.8% / -12.0% /  -0.5%
+
+Breakdown by hold-out subset (s2049 vs seed2042 c1 vs seed2042 c2):
+  [s2049]
+    gpu  n=  858 | obs  3.66/ 7.21/ 8.70 s | mod  3.56/ 8.08/10.87 s | err p50/p90/p99 =  -2.7% / +12.0% / +24.9%
+    llvm n=  613 | obs  4.67/ 8.17/10.80 s | mod  4.64/ 8.78/12.37 s | err p50/p90/p99 =  -0.8% /  +7.5% / +14.6%
+    cpu  n=  192 | obs 14.23/25.89/38.46 s | mod 14.80/27.47/43.35 s | err p50/p90/p99 =  +4.0% /  +6.1% / +12.7%
+  [seed2042_c1]
+    gpu  n=12878 | obs  3.60/ 7.01/ 8.76 s | mod  3.39/ 7.71/10.44 s | err p50/p90/p99 =  -5.7% /  +9.9% / +19.2%
+    llvm n= 9096 | obs  4.34/ 8.22/10.91 s | mod  4.29/ 8.28/11.98 s | err p50/p90/p99 =  -1.2% /  +0.7% /  +9.8%
+    cpu  n= 2362 | obs 11.35/23.54/39.33 s | mod 11.57/21.91/40.89 s | err p50/p90/p99 =  +1.9% /  -7.0% /  +4.0%
+  [seed2042_c2]
+    gpu  n=22808 | obs  3.48/ 6.74/ 7.84 s | mod  3.25/ 7.23/ 9.75 s | err p50/p90/p99 =  -6.5% /  +7.2% / +24.3%
+
+Note on GPU/LLVM p99 overshoot under D160 Q22 (no per-path bias split):
+  Mean work per tier is within 0.3-1.5% on hold-out (gpu +1.5%, llvm +0.5%, cpu -0.3%).
+  On GPU, within-path noise is small (sig_in ~0.068), while between-path bias is larger
+  (sig_bet ~0.109), driven by high-motion f1/f1_full driver encode (~2.8 s vs ~1.8 s pred,
+  ratio 1.35-1.65) vs forecast (work 6.8-8.5 s, ratio ~0.99 +/- 0.06). Resampling one
+  tier-wide empirical ratio independently onto forecast inflates GPU p99 (+18-19%).
+
+5. Mechanistic Network Models (fit on non-holdout mct_none rows)
+------------------------------------------------------------------------
+Asset path catalog: 959 paths (from cache-run [ASSET] site logs)
+mct_none rows: train=14914, holdout=4729
+Asset params: e0=7.258 ms/file, R=1.861 RTT/file, W=1.848 MB/RTT (1/W=0.5413), sigma_log=0.295
+Legs params:  req=1.000 RTT, head=1.098 RTT, total=2.098 RTT
+Body params:  a0=2.80 ms, a_rtt=5.903 ms/RTT, b0=5.20 ms/MB, b_rtt=2.787 ms/(MB*RTT)
+
+Asset mean error by RTT (ms):
+  train  : d=  0: obs=   202 pred=   191 (-5.5%) | d= 10: obs=   660 pred=   753 (+14.1%) | d= 30: obs=  1827 pred=  1833 (+0.3%) | d= 60: obs=  3744 pred=  3667 (-2.1%) | d=100: obs=  6185 pred=  5819 (-5.9%) | d=200: obs= 13307 pred= 11447 (-14.0%)
+  holdout: d= 30: obs=  1711 pred=  1743 (+1.8%) | d= 60: obs=  3523 pred=  3608 (+2.4%)
+
+Body mean error by RTT (ms):
+  train  : d=  0: obs=   19 pred=   18 (-4.2%) | d= 10: obs=   98 pred=  156 (+58.6%) | d= 30: obs=  398 pred=  427 (+7.3%) | d= 60: obs=  890 pred=  814 (-8.5%) | d=100: obs= 1447 pred= 1392 (-3.7%) | d=200: obs= 3508 pred= 2773 (-21.0%)
+  holdout: d= 30: obs=  392 pred=  424 (+8.2%) | d= 60: obs=  884 pred=  807 (-8.7%)
+
+Untimed site tail U = max(0, net_ms - legs * RTT) summary by RTT (ms):
+  d=  0 ms (n= 300): U p50= 14.0 ms, p90= 152.1 ms, p99=  205.1 ms
+  d= 10 ms (n= 300): U p50= 15.0 ms, p90= 148.4 ms, p99=  208.0 ms
+  d= 30 ms (n=7698): U p50= 25.1 ms, p90= 196.1 ms, p99=  239.1 ms
+  d= 60 ms (n=6016): U p50= 24.1 ms, p90= 191.1 ms, p99= 1661.1 ms
+  d=100 ms (n= 300): U p50= 26.2 ms, p90= 194.5 ms, p99= 2210.6 ms
+  d=200 ms (n= 300): U p50= 53.4 ms, p90= 222.9 ms, p99=10404.2 ms
