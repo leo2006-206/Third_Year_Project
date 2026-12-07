@@ -1,0 +1,714 @@
+//! Model slots of the `sim` binary (D153 Q10): one slot per time source (asset, work, U, body),
+//! kind + params from the sim setting. A request's times are drawn when its site is chosen
+//! (they depend on the site), with per-request KEYED draws (seed.rs): request i gets the same
+//! uniforms whatever policy ran before it (common random numbers, D147 Q14).
+//!
+//! Kinds (files = sim/model/ from stat_predict/sim_train, schemas in its README):
+//! - `fixed`  (any slot): `ms` = constant (hand-made tests).
+//! - work `sampled`: `coef` (work_coef.csv), `features` (stat_predict/features.csv), `factor`
+//!   (factor.csv), `residual` (residual.csv). work = sum over stages of
+//!   (a + sum beta x) x factor[machine, stage, backend] x seg_frac, x ONE residual draw per
+//!   request for the site's tier (empirical inverse CDF, or lognormal for thin tiers); the
+//!   co-location (1 + beta k) is applied by the engine (setting.beta). Same formula as
+//!   sim_train/work_model.py _predict_uncoloc + sample_from_residual_table.
+//! - asset `mechanistic`: `network` (network.toml [asset]), `paths` (asset_paths.csv):
+//!   (n_small + n_video) x (e0 + R x RTT) + video MB x RTT / W (deterministic; mean fit).
+//!   Optional `files` (asset_files.csv) + `hit_file_ms`: per-resource list for the Alfu asset cache;
+//!   a missed file costs e0 + R x RTT (+ MB x RTT / W if >= 100 kB, sim_train SMALL_THRESHOLD_BYTES),
+//!   a hit costs hit_file_ms (Dana still requests it, the site serves it from disk). Sum over all
+//!   files = the formula above.
+//! - body `mechanistic`: network.toml [body]: (a0 + a_rtt x RTT) + (b0 + b_rtt x RTT) x resp MB.
+//! - u `table`: `table` (u_table.csv): quantile draw at the site RTT, linear between the two
+//!   nearest table RTTs (clamped outside).
+
+use crate::config::{Setting, Slot};
+use crate::csvio::Table;
+use crate::des::from_ms;
+use crate::engine::JobTimes;
+use crate::seed::Seeds;
+use crate::seq::SeqReq;
+use rand_core::Rng;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// What the models give for one request on one site.
+pub struct Drawn {
+    pub times: JobTimes,
+    /// decode / render / encode share of work (CSV stage columns).
+    pub stage_frac: [f64; 3],
+    pub size_bytes: u64,
+}
+
+const STAGES: [&str; 3] = ["decode", "render", "encode"];
+
+/// Uniform in [0, 1) from 53 random bits.
+fn uniform(rng: &mut impl Rng) -> f64 {
+    (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Standard normal (Box-Muller).
+fn normal(rng: &mut impl Rng) -> f64 {
+    let u1 = 1.0 - uniform(rng); // (0, 1]
+    let u2 = uniform(rng);
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// Linear interpolation of y at x on sorted knots (clamped), like numpy.interp.
+fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
+    if x <= xs[0] {
+        return ys[0];
+    }
+    let n = xs.len();
+    if x >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    let i = xs.partition_point(|&v| v <= x); // xs[i-1] <= x < xs[i]
+    let (x0, x1, y0, y1) = (xs[i - 1], xs[i], ys[i - 1], ys[i]);
+    if x1 == x0 {
+        y0
+    } else {
+        y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    }
+}
+
+fn param_str<'a>(slot_name: &str, s: &'a Slot, k: &str) -> Result<&'a str, String> {
+    s.params.get(k).and_then(|v| v.as_str()).ok_or(format!(
+        "model slot '{slot_name}' ({}): missing string '{k}'",
+        s.kind
+    ))
+}
+
+fn param_num(slot_name: &str, s: &Slot, k: &str) -> Result<f64, String> {
+    let v = s.params.get(k).ok_or(format!(
+        "model slot '{slot_name}' ({}): missing '{k}'",
+        s.kind
+    ))?;
+    let x = v
+        .as_float()
+        .or(v.as_integer().map(|i| i as f64))
+        .ok_or(format!("model slot '{slot_name}': '{k}' must be a number"))?;
+    if x.is_finite() && x >= 0.0 {
+        Ok(x)
+    } else {
+        Err(format!("model slot '{slot_name}': '{k}' must be >= 0"))
+    }
+}
+
+fn toml_table(path: &str, section: &str) -> Result<BTreeMap<String, f64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let v: toml::Table = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let t = v
+        .get(section)
+        .and_then(|s| s.as_table())
+        .ok_or(format!("{path}: no [{section}]"))?;
+    Ok(t.iter()
+        .filter_map(|(k, v)| {
+            v.as_float()
+                .or(v.as_integer().map(|i| i as f64))
+                .map(|x| (k.clone(), x))
+        })
+        .collect())
+}
+
+fn need(m: &BTreeMap<String, f64>, path: &str, k: &str) -> Result<f64, String> {
+    m.get(k).copied().ok_or(format!("{path}: missing '{k}'"))
+}
+
+/// Per-path asset summary (asset_paths.csv).
+#[derive(Clone, Copy)]
+struct PathAssets {
+    n_files: f64,
+    video_mb: f64,
+    resp_bytes: u64,
+}
+
+/// Path table + row order (asset_files.csv path_idx = 0-based row).
+fn read_asset_paths(path: &str) -> Result<(HashMap<String, PathAssets>, Vec<String>), String> {
+    let t = Table::read(Path::new(path))?;
+    let mut m = HashMap::with_capacity(t.rows.len());
+    let mut order = Vec::with_capacity(t.rows.len());
+    for r in 0..t.rows.len() {
+        order.push(t.str(r, "path")?.to_string());
+        m.insert(
+            t.str(r, "path")?.to_string(),
+            PathAssets {
+                n_files: t.f64(r, "n_small")? + t.f64(r, "n_video")?,
+                video_mb: t.f64(r, "video_bytes")? / 1e6,
+                resp_bytes: t.f64(r, "resp_bytes")?.round().max(0.0) as u64,
+            },
+        );
+    }
+    Ok((m, order))
+}
+
+/// Video threshold of the network fit (stat_predict/sim_train/network_model.py).
+const SMALL_THRESHOLD_BYTES: u64 = 100_000;
+
+/// asset_files.csv -> per path: [(resource, bytes)].
+fn read_asset_files(
+    path: &str,
+    order: &[String],
+) -> Result<HashMap<String, Vec<(String, u64)>>, String> {
+    let t = Table::read(Path::new(path))?;
+    let mut m: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for r in 0..t.rows.len() {
+        let i = t.u64(r, "path_idx")? as usize;
+        let p = order
+            .get(i)
+            .ok_or(format!("{path}: path_idx {i} not in the path table"))?;
+        m.entry(p.clone())
+            .or_default()
+            .push((t.str(r, "resource")?.to_string(), t.u64(r, "bytes")?));
+    }
+    Ok(m)
+}
+
+enum Residual {
+    Empirical { q: Vec<f64>, ratio: Vec<f64> },
+    Lognormal { mu: f64, sigma: f64 },
+}
+
+impl Residual {
+    fn draw(&self, rng: &mut impl Rng) -> f64 {
+        match self {
+            Residual::Empirical { q, ratio } => interp(uniform(rng), q, ratio),
+            Residual::Lognormal { mu, sigma } => (mu + sigma * normal(rng)).exp(),
+        }
+    }
+}
+
+/// One stage on one site: a + sum beta x (s per full segment), times the machine factor.
+#[derive(Clone)]
+struct StageModel {
+    a: f64,
+    /// (feature column, beta) for the non-zero betas.
+    betas: Vec<(usize, f64)>,
+    factor: f64,
+}
+
+struct WorkModel {
+    /// features.csv rows by path (column order = `cols`).
+    rows: HashMap<String, Vec<f64>>,
+    seg_frac: usize,
+    /// Per site: per stage (a, [(feature col, beta)], factor).
+    site_stages: Vec<[StageModel; 3]>,
+    /// Per site: residual of its tier.
+    site_residual: Vec<usize>,
+    residuals: Vec<Residual>,
+}
+
+/// Residual tier of a site (sim_train/data.py site_config_for_port): render backend, prefixed
+/// cpudec_ when decode is on the CPU.
+pub fn tier(decode: &str, render: &str) -> String {
+    let base = match render {
+        "gpu" => "gpu",
+        "llvmpipe" => "llvm",
+        _ => "cpu",
+    };
+    if decode == "cpu" {
+        format!("cpudec_{base}")
+    } else {
+        base.to_string()
+    }
+}
+
+impl WorkModel {
+    fn load(slot: &Slot, setting: &Setting) -> Result<Self, String> {
+        let coef_p = param_str("work", slot, "coef")?;
+        let feat_p = param_str("work", slot, "features")?;
+        let fac_p = param_str("work", slot, "factor")?;
+        let res_p = param_str("work", slot, "residual")?;
+
+        let ft = Table::read(Path::new(feat_p))?;
+        let pcol = ft.col("path")?;
+        let cols: Vec<String> = ft
+            .header
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != pcol)
+            .map(|(_, h)| h.clone())
+            .collect();
+        let mut rows = HashMap::with_capacity(ft.rows.len());
+        for r in 0..ft.rows.len() {
+            let x = cols
+                .iter()
+                .map(|c| ft.f64(r, c))
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.insert(ft.str(r, "path")?.to_string(), x);
+        }
+        let fidx = |c: &str| {
+            cols.iter()
+                .position(|h| h == c)
+                .ok_or(format!("{feat_p}: no column '{c}'"))
+        };
+        let seg_frac = fidx("seg_frac")?;
+
+        // coef: (stage, backend) -> (a, [(feature col, beta != 0)])
+        let ct = Table::read(Path::new(coef_p))?;
+        let mut coef: HashMap<(String, String), StageModel> = HashMap::new();
+        for r in 0..ct.rows.len() {
+            let mut betas = vec![];
+            for h in &ct.header {
+                if h == "stage" || h == "backend" || h == "a" {
+                    continue;
+                }
+                let b = ct.f64(r, h)?;
+                if b != 0.0 {
+                    betas.push((fidx(h)?, b));
+                }
+            }
+            coef.insert(
+                (ct.str(r, "stage")?.into(), ct.str(r, "backend")?.into()),
+                StageModel {
+                    a: ct.f64(r, "a")?,
+                    betas,
+                    factor: 1.0,
+                },
+            );
+        }
+
+        let fac_t = Table::read(Path::new(fac_p))?;
+        let mut factor: HashMap<(String, String, String), f64> = HashMap::new();
+        for r in 0..fac_t.rows.len() {
+            factor.insert(
+                (
+                    fac_t.str(r, "machine")?.into(),
+                    fac_t.str(r, "stage")?.into(),
+                    fac_t.str(r, "backend")?.into(),
+                ),
+                fac_t.f64(r, "factor")?,
+            );
+        }
+
+        // residual: tier -> knots or lognormal
+        let rt = Table::read(Path::new(res_p))?;
+        let mut knots: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
+        let mut logn: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for r in 0..rt.rows.len() {
+            let t = rt.str(r, "tier")?.to_string();
+            match rt.str(r, "mode")? {
+                "empirical" => knots
+                    .entry(t)
+                    .or_default()
+                    .push((rt.f64(r, "q")?, rt.f64(r, "ratio")?)),
+                "lognormal" => {
+                    logn.insert(t, (rt.f64(r, "mu_log")?, rt.f64(r, "sigma_log")?));
+                }
+                m => return Err(format!("{res_p}: unknown mode '{m}'")),
+            }
+        }
+        let mut res_names: Vec<String> = vec![];
+        let mut residuals = vec![];
+        let mut site_stages = vec![];
+        let mut site_residual = vec![];
+        for s in &setting.site {
+            let backends = [
+                s.decode.clone(),
+                s.render.clone(),
+                format!("{}+{}", s.render, s.encode),
+            ];
+            let mut st: Vec<StageModel> = vec![];
+            for (stage, bk) in STAGES.iter().zip(&backends) {
+                let m = coef.get(&(stage.to_string(), bk.clone())).ok_or(format!(
+                    "{coef_p}: no work model for {stage} | {bk} (site '{}')",
+                    s.name
+                ))?;
+                let f = *factor
+                    .get(&(s.machine.clone(), stage.to_string(), bk.clone()))
+                    .ok_or(format!(
+                        "{fac_p}: no factor for machine '{}' {stage} | {bk} (site '{}')",
+                        s.machine, s.name
+                    ))?;
+                st.push(StageModel {
+                    factor: f,
+                    ..m.clone()
+                });
+            }
+            site_stages.push(st.try_into().map_err(|_| "3 stages")?);
+            let t = tier(&s.decode, &s.render);
+            let i = match res_names.iter().position(|n| *n == t) {
+                Some(i) => i,
+                None => {
+                    let r = if let Some(k) = knots.get_mut(&t) {
+                        k.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        Residual::Empirical {
+                            q: k.iter().map(|x| x.0).collect(),
+                            ratio: k.iter().map(|x| x.1).collect(),
+                        }
+                    } else if let Some(&(mu, sigma)) = logn.get(&t) {
+                        Residual::Lognormal { mu, sigma }
+                    } else {
+                        return Err(format!(
+                            "{res_p}: no residual for tier '{t}' (site '{}')",
+                            s.name
+                        ));
+                    };
+                    residuals.push(r);
+                    res_names.push(t);
+                    residuals.len() - 1
+                }
+            };
+            site_residual.push(i);
+        }
+        Ok(WorkModel {
+            rows,
+            seg_frac,
+            site_stages,
+            site_residual,
+            residuals,
+        })
+    }
+
+    /// Per-stage mean work (ms) on `site`, before the residual.
+    fn stages_ms(&self, path: &str, site: usize) -> [f64; 3] {
+        let x = &self.rows[path];
+        let sf = x[self.seg_frac];
+        self.site_stages[site].each_ref().map(|m| {
+            (m.a + m.betas.iter().map(|(i, b)| b * x[*i]).sum::<f64>()) * m.factor * sf * 1000.0
+        })
+    }
+}
+
+struct AssetModel {
+    e0: f64,
+    r: f64,
+    w: f64,
+    /// Per-path resource list (asset cache only).
+    files: Option<HashMap<String, Vec<(String, u64)>>>,
+    hit_file_ms: f64,
+}
+
+impl AssetModel {
+    fn file_ms(&self, bytes: u64, rtt: f64) -> f64 {
+        let mut ms = self.e0 + self.r * rtt;
+        if bytes >= SMALL_THRESHOLD_BYTES {
+            ms += bytes as f64 / 1e6 * rtt / self.w;
+        }
+        ms
+    }
+}
+
+struct BodyModel {
+    a0: f64,
+    a_rtt: f64,
+    b0: f64,
+    b_rtt: f64,
+}
+
+struct UTable {
+    /// (rtt, q knots, u knots), sorted by rtt.
+    rtts: Vec<(f64, Vec<f64>, Vec<f64>)>,
+}
+
+impl UTable {
+    fn load(path: &str) -> Result<Self, String> {
+        let t = Table::read(Path::new(path))?;
+        let mut by: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
+        for r in 0..t.rows.len() {
+            let rtt = t.f64(r, "rtt_ms")?;
+            by.entry((rtt * 1000.0).round() as i64)
+                .or_default()
+                .push((t.f64(r, "q")?, t.f64(r, "u_ms")?));
+        }
+        if by.is_empty() {
+            return Err(format!("{path}: empty"));
+        }
+        Ok(UTable {
+            rtts: by
+                .into_iter()
+                .map(|(k, mut v)| {
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    (
+                        k as f64 / 1000.0,
+                        v.iter().map(|x| x.0).collect(),
+                        v.iter().map(|x| x.1).collect(),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn at(&self, rtt: f64, u: f64) -> f64 {
+        let v = |i: usize| interp(u, &self.rtts[i].1, &self.rtts[i].2);
+        let n = self.rtts.len();
+        if rtt <= self.rtts[0].0 {
+            return v(0);
+        }
+        if rtt >= self.rtts[n - 1].0 {
+            return v(n - 1);
+        }
+        let i = self.rtts.partition_point(|r| r.0 <= rtt);
+        let (r0, r1) = (self.rtts[i - 1].0, self.rtts[i].0);
+        v(i - 1) + (v(i) - v(i - 1)) * (rtt - r0) / (r1 - r0)
+    }
+}
+
+enum WorkKind {
+    Fixed(f64),
+    Sampled(Box<WorkModel>),
+}
+enum AssetKind {
+    Fixed(f64),
+    Mech(AssetModel),
+}
+enum BodyKind {
+    Fixed(f64),
+    Mech(BodyModel),
+}
+enum UKind {
+    Fixed(f64),
+    Table(UTable),
+}
+
+type PathTable = (HashMap<String, PathAssets>, Vec<String>);
+
+/// Load the asset / body slot's path table once (both slots must name the same file).
+fn load_paths(
+    paths: &mut Option<(String, PathTable)>,
+    slot_name: &str,
+    s: &Slot,
+) -> Result<(), String> {
+    let p = param_str(slot_name, s, "paths")?;
+    match paths {
+        Some((q, _)) if q == p => Ok(()),
+        Some((q, _)) => Err(format!(
+            "asset and body slots name different path tables ({q}, {p})"
+        )),
+        None => {
+            *paths = Some((p.to_string(), read_asset_paths(p)?));
+            Ok(())
+        }
+    }
+}
+
+fn refuse(slot_name: &str, k: &str) -> String {
+    if k == "trace" {
+        format!(
+            "model slot '{slot_name}' has kind 'trace': the sim binary needs sampled kinds (use the trace binary to replay a real run)"
+        )
+    } else {
+        format!("model slot '{slot_name}': unknown kind '{k}'")
+    }
+}
+
+pub struct Models {
+    work: WorkKind,
+    asset: AssetKind,
+    body: BodyKind,
+    u: UKind,
+    /// Path table (asset_paths.csv) when a mechanistic asset / body slot loaded it.
+    paths: Option<HashMap<String, PathAssets>>,
+    rtt: Vec<f64>,
+    hit: f64,
+}
+
+impl Models {
+    pub fn new(setting: &Setting) -> Result<Self, String> {
+        let m = &setting.models;
+        let mut paths: Option<(String, PathTable)> = None;
+        let work = match m.work.kind.as_str() {
+            "fixed" => WorkKind::Fixed(param_num("work", &m.work, "ms")?),
+            "sampled" => WorkKind::Sampled(Box::new(WorkModel::load(&m.work, setting)?)),
+            k => return Err(refuse("work", k)),
+        };
+        let asset = match m.asset.kind.as_str() {
+            "fixed" => AssetKind::Fixed(param_num("asset", &m.asset, "ms")?),
+            "mechanistic" => {
+                let p = param_str("asset", &m.asset, "network")?;
+                let t = toml_table(p, "asset")?;
+                load_paths(&mut paths, "asset", &m.asset)?;
+                let files = match m.asset.params.get("files").and_then(|v| v.as_str()) {
+                    Some(f) => Some(read_asset_files(
+                        f,
+                        &paths.as_ref().expect("loaded above").1.1,
+                    )?),
+                    None => None,
+                };
+                AssetKind::Mech(AssetModel {
+                    e0: need(&t, p, "e0_ms")?,
+                    r: need(&t, p, "r_rtt")?,
+                    w: need(&t, p, "w_mb_per_rtt")?,
+                    files,
+                    hit_file_ms: match m.asset.params.get("hit_file_ms") {
+                        Some(_) => param_num("asset", &m.asset, "hit_file_ms")?,
+                        None => 0.0,
+                    },
+                })
+            }
+            k => return Err(refuse("asset", k)),
+        };
+        let body = match m.body.kind.as_str() {
+            "fixed" => BodyKind::Fixed(param_num("body", &m.body, "ms")?),
+            "mechanistic" => {
+                let p = param_str("body", &m.body, "network")?;
+                let t = toml_table(p, "body")?;
+                load_paths(&mut paths, "body", &m.body)?;
+                BodyKind::Mech(BodyModel {
+                    a0: need(&t, p, "a0_ms")?,
+                    a_rtt: need(&t, p, "a_rtt")?,
+                    b0: need(&t, p, "b0_ms_per_mb")?,
+                    b_rtt: need(&t, p, "b_rtt_per_mb")?,
+                })
+            }
+            k => return Err(refuse("body", k)),
+        };
+        let hit = match &m.hit {
+            None => 4.0,
+            Some(h) if h.kind == "fixed" => param_num("hit", h, "ms")?,
+            Some(h) => return Err(refuse("hit", &h.kind)),
+        };
+        let u = match m.u.kind.as_str() {
+            "fixed" => UKind::Fixed(param_num("u", &m.u, "ms")?),
+            "table" => UKind::Table(UTable::load(param_str("u", &m.u, "table")?)?),
+            k => return Err(refuse("u", k)),
+        };
+        Ok(Models {
+            work,
+            asset,
+            body,
+            u,
+            paths: paths.map(|p| p.1.0),
+            rtt: setting.site.iter().map(|s| s.rtt_ms).collect(),
+            hit,
+        })
+    }
+
+    /// Segment-cache hit time at main (ms).
+    pub fn hit_ms(&self) -> f64 {
+        self.hit
+    }
+
+    /// Asset-cache support: a mechanistic asset slot with a `files` list.
+    pub fn check_asset_cache(&self) -> Result<(), String> {
+        match &self.asset {
+            AssetKind::Mech(a) if a.files.is_some() => Ok(()),
+            _ => Err("asset cache on: the asset slot must be 'mechanistic' with a 'files' list (sim/model/asset_files.csv)".into()),
+        }
+    }
+
+    /// Asset time (ms) of `path` on `site` through that site's asset cache: hits cost
+    /// hit_file_ms, misses pay the fetch and are added (rust_obm CacheIndex = PolicyCache policy).
+    /// Returns (ms, hits, misses).
+    pub fn asset_cached(
+        &self,
+        path: &str,
+        site: usize,
+        cache: &mut rust_obm::mod_feature::CacheIndex,
+    ) -> (f64, u32, u32) {
+        let AssetKind::Mech(a) = &self.asset else {
+            panic!("check_asset_cache first")
+        };
+        let files = a.files.as_ref().expect("check_asset_cache first");
+        let rtt = self.rtt[site];
+        let (mut ms, mut hits, mut misses) = (0.0, 0, 0);
+        for (res, bytes) in files.get(path).map(Vec::as_slice).unwrap_or(&[]) {
+            if cache.use_key(res) {
+                ms += a.hit_file_ms;
+                hits += 1;
+            } else {
+                ms += a.file_ms(*bytes, rtt);
+                misses += 1;
+                if (*bytes as usize) <= cache.byte_cap() {
+                    cache.insert(res, *bytes as usize);
+                }
+            }
+        }
+        (ms, hits, misses)
+    }
+
+    /// Every seq path must be known to the loaded tables (else the sim would invent times).
+    pub fn check_paths(&self, reqs: &[SeqReq]) -> Result<(), String> {
+        let mut missing: Vec<&str> = vec![];
+        for r in reqs {
+            let in_work = match &self.work {
+                WorkKind::Sampled(w) => w.rows.contains_key(&r.path),
+                WorkKind::Fixed(_) => true,
+            };
+            let in_paths = self.paths.as_ref().is_none_or(|p| p.contains_key(&r.path));
+            if (!in_work || !in_paths) && !missing.contains(&r.path.as_str()) {
+                missing.push(&r.path);
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} seq path(s) not in the model tables, e.g. {}",
+                missing.len(),
+                missing[..missing.len().min(3)].join(" ; ")
+            ))
+        }
+    }
+
+    /// Times of request `req` on site `site` (keyed draws: same request -> same draws).
+    pub fn draw(&self, req: &SeqReq, site: usize, seeds: &Seeds) -> Drawn {
+        let rtt = self.rtt[site];
+        let pa = self.paths.as_ref().map(|p| p[&req.path]);
+        let (work, stage_frac) = match &self.work {
+            WorkKind::Fixed(ms) => (*ms, [0.0; 3]),
+            WorkKind::Sampled(w) => {
+                let st = w.stages_ms(&req.path, site);
+                let mean: f64 = st.iter().sum();
+                let mut rng = seeds.keyed("work", req.idx);
+                let ratio = w.residuals[w.site_residual[site]].draw(&mut rng);
+                let frac = if mean > 0.0 {
+                    st.map(|x| x / mean)
+                } else {
+                    [0.0; 3]
+                };
+                (mean * ratio, frac)
+            }
+        };
+        let asset = match &self.asset {
+            AssetKind::Fixed(ms) => *ms,
+            AssetKind::Mech(a) => {
+                let p = pa.expect("paths loaded with the asset slot");
+                p.n_files * (a.e0 + a.r * rtt) + p.video_mb * rtt / a.w
+            }
+        };
+        let body = match &self.body {
+            BodyKind::Fixed(ms) => *ms,
+            BodyKind::Mech(b) => {
+                let p = pa.expect("paths loaded with the body slot");
+                (b.a0 + b.a_rtt * rtt) + (b.b0 + b.b_rtt * rtt) * (p.resp_bytes as f64 / 1e6)
+            }
+        };
+        let u = match &self.u {
+            UKind::Fixed(ms) => *ms,
+            UKind::Table(t) => t.at(rtt, uniform(&mut seeds.keyed("u", req.idx))),
+        };
+        Drawn {
+            times: JobTimes {
+                asset: from_ms(asset),
+                work: from_ms(work),
+                u: from_ms(u),
+                body: from_ms(body),
+                hit: 0,
+            },
+            stage_frac,
+            size_bytes: pa.map_or(0, |p| p.resp_bytes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interp_clamps_and_is_linear() {
+        let xs = [0.0, 0.5, 1.0];
+        let ys = [1.0, 2.0, 4.0];
+        assert_eq!(interp(-1.0, &xs, &ys), 1.0);
+        assert_eq!(interp(0.25, &xs, &ys), 1.5);
+        assert_eq!(interp(0.75, &xs, &ys), 3.0);
+        assert_eq!(interp(2.0, &xs, &ys), 4.0);
+    }
+
+    #[test]
+    fn tiers_follow_sim_train() {
+        assert_eq!(tier("gpu", "gpu"), "gpu");
+        assert_eq!(tier("gpu", "llvmpipe"), "llvm");
+        assert_eq!(tier("cpu", "cpu"), "cpudec_cpu");
+    }
+}

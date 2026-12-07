@@ -110,6 +110,7 @@ pub fn read_trace(path: &Path, setting: &Setting) -> Result<TraceInput, String> 
         out.jobs.push(Job {
             idx,
             arrive: from_ms(sched + lag),
+            hit: site.is_none(),
             site,
             times,
         });

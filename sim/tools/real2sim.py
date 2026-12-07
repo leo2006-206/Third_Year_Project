@@ -56,7 +56,7 @@ def main():
             if s:
                 sites.append(parse_site(*s.groups()))
             elif line.startswith('Segment cache ON:'):
-                mib, pol = re.match(r'Segment cache ON: (\d+) MiB, (\w+)', line).groups()
+                mib, pol = re.match(r'Segment cache ON: (\d+) Mi?B, (\w+)', line).groups()
                 setup['segment_cache_mib'] = int(mib)
                 setup['segment_cache_policy'] = pol
             elif line.startswith('MCT:') and 'fallback on' in line:
@@ -72,7 +72,7 @@ def main():
             for i, line in enumerate(f):
                 if i > 200:
                     break
-                mm = re.match(r'Asset cache ON: (\d+) MiB, (\w+)', line)
+                mm = re.match(r'Asset cache ON: (\d+) Mi?B, (\w+)', line)
                 if mm:
                     setup['asset_cache_mib'] = int(mm.group(1))
                     setup['asset_cache_policy'] = mm.group(2)

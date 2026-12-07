@@ -156,6 +156,10 @@ pub struct Models {
     pub u: Slot,
     #[serde(default)]
     pub body: Slot,
+    /// Segment-cache hit time at main (sim only; unset = fixed 4 ms, measured mean 4.05 ms over
+    /// 4105 sitefix 2037 Slfu hits).
+    #[serde(default)]
+    pub hit: Option<Slot>,
 }
 
 /// Sim setting (where / how the setup runs).

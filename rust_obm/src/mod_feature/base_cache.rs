@@ -62,18 +62,112 @@ impl Entry {
     }
 }
 
-/// Everything guarded by the one lock: the entries, the bytes they hold, and the use clock.
-#[derive(Default)]
-struct Inner {
+/// The policy state of a byte-capped LRU / LFU cache, with NO storage: keys, sizes, use counts
+/// and the use clock. `PolicyCache` keeps one behind its lock (and the bytes on disk); the
+/// simulator (rust_sim) uses it directly, so both evict exactly the same entries.
+pub struct CacheIndex {
     map: HashMap<String, Entry>,
     used: usize,
     tick: u64,
+    byte_cap: usize,
+    policy: CachePolicy,
 }
 
-impl Inner {
+impl CacheIndex {
+    pub fn new(byte_cap: usize, policy: CachePolicy) -> Self {
+        Self {
+            map: HashMap::new(),
+            used: 0,
+            tick: 0,
+            byte_cap,
+            policy,
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick += 1;
         self.tick
+    }
+
+    pub fn byte_cap(&self) -> usize {
+        self.byte_cap
+    }
+
+    pub fn policy(&self) -> CachePolicy {
+        self.policy
+    }
+
+    /// One clock step; if `key` is cached it counts as a use. True = cached.
+    /// (`PolicyCache::get` and the first step of `add`.)
+    pub fn use_key(&mut self, key: &str) -> bool {
+        let tick = self.next_tick();
+        match self.map.get_mut(key) {
+            Some(entry) => {
+                entry.touch(tick);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records `key` (not cached, `size <= byte_cap`), evicting in the policy's order until it
+    /// fits. Returns the evicted keys.
+    pub fn insert(&mut self, key: &str, size: usize) -> Vec<String> {
+        let policy = self.policy;
+        let mut victims = Vec::new();
+        while self.used + size > self.byte_cap {
+            let Some(victim) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| policy.rank(e))
+                .map(|(k, _)| k.clone())
+            else {
+                break; // empty map: cannot happen since size <= byte_cap
+            };
+            let entry = self.map.remove(&victim).expect("victim came from the map");
+            self.used -= entry.size;
+            victims.push(victim);
+        }
+        let last_use = self.next_tick();
+        self.map.insert(
+            key.to_string(),
+            Entry {
+                last_use,
+                uses: 1,
+                size,
+            },
+        );
+        self.used += size;
+        victims
+    }
+
+    /// `PolicyCache::add` without storage: Err(InvalidInput) if bigger than the cache,
+    /// Err(AlreadyExists) if cached (counts as a use), else Ok(evicted keys).
+    pub fn add(&mut self, key: &str, size: usize) -> io::Result<Vec<String>> {
+        if size > self.byte_cap {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.use_key(key) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(self.insert(key, size))
+    }
+
+    /// Peek: not a use.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 }
 
@@ -83,9 +177,7 @@ impl Inner {
 /// briefly exceed `byte_cap` by files being written or victims not yet deleted.
 pub struct PolicyCache {
     table: CacheTable,
-    inner: Mutex<Inner>,
-    byte_cap: usize,
-    policy: CachePolicy,
+    inner: Mutex<CacheIndex>,
 }
 
 impl PolicyCache {
@@ -96,14 +188,12 @@ impl PolicyCache {
     ) -> io::Result<Self> {
         Ok(Self {
             table: CacheTable::new(base_path)?,
-            inner: Mutex::new(Inner::default()),
-            byte_cap,
-            policy,
+            inner: Mutex::new(CacheIndex::new(byte_cap, policy)),
         })
     }
 
     pub fn policy(&self) -> CachePolicy {
-        self.policy
+        self.lock().policy()
     }
 
     /// Caches `buffer` under `key`, evicting entries in the policy's order until it fits.
@@ -112,18 +202,13 @@ impl PolicyCache {
     /// from writing the file (nothing is evicted then).
     pub fn add(&self, key: &str, buffer: &[u8]) -> io::Result<()> {
         let size = buffer.len();
-        if size > self.byte_cap {
+        if size > self.lock().byte_cap() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
 
         // Lock 1: already cached -> just a use
-        {
-            let mut inner = self.lock();
-            let tick = inner.next_tick();
-            if let Some(entry) = inner.map.get_mut(key) {
-                entry.touch(tick);
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
+        if self.lock().use_key(key) {
+            return Err(io::ErrorKind::AlreadyExists.into());
         }
 
         // No lock: write the file. CacheTable lets only one concurrent add of a key succeed,
@@ -131,32 +216,7 @@ impl PolicyCache {
         self.table.insert(key, buffer)?;
 
         // Lock 2: evict victims from the map, then record the new entry
-        let victims = {
-            let mut inner = self.lock();
-            let mut victims = Vec::new();
-            while inner.used + size > self.byte_cap {
-                let Some(victim) = inner
-                    .map
-                    .iter()
-                    .min_by_key(|(_, e)| self.policy.rank(e))
-                    .map(|(k, _)| k.clone())
-                else {
-                    break; // empty map: cannot happen since size <= byte_cap
-                };
-                let entry = inner.map.remove(&victim).expect("victim came from the map");
-                inner.used -= entry.size;
-                victims.push(victim);
-            }
-            let last_use = inner.next_tick();
-            let entry = Entry {
-                last_use,
-                uses: 1,
-                size,
-            };
-            inner.map.insert(key.to_string(), entry);
-            inner.used += size;
-            victims
-        };
+        let victims = self.lock().insert(key, size);
 
         // No lock: delete the victims' files. They already left the map, so `get` misses them,
         // and readers that opened one earlier keep their handle.
@@ -168,10 +228,8 @@ impl PolicyCache {
 
     /// Opens the cached file for `key` and marks it used. None on a miss.
     pub fn get(&self, key: &str) -> Option<(File, usize)> {
-        {
-            let mut inner = self.lock();
-            let tick = inner.next_tick();
-            inner.map.get_mut(key)?.touch(tick);
+        if !self.lock().use_key(key) {
+            return None;
         }
         // Outside the lock: if the entry was evicted just now, this is simply a miss
         self.table.get(key)
@@ -179,15 +237,15 @@ impl PolicyCache {
 
     /// True if `key` is cached. A peek: does not count as a use and opens no file.
     pub fn contains_key(&self, key: &str) -> bool {
-        self.lock().map.contains_key(key)
+        self.lock().contains_key(key)
     }
 
     /// Bytes held by cached entries.
     pub fn used(&self) -> usize {
-        self.lock().used
+        self.lock().used()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> MutexGuard<'_, CacheIndex> {
         // A panic while holding the lock leaves the state consistent, so keep using it
         self.inner
             .lock()
@@ -339,6 +397,26 @@ mod test {
         assert!(cache.contains_key("b"));
         assert!(cache.contains_key("c"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_index_evicts_like_the_file_cache() {
+        // same sequence as test_lfu_keeps_frequently_used, without storage
+        let mut idx = CacheIndex::new(10, CachePolicy::Lfu);
+        assert!(idx.add("hot", 4).unwrap().is_empty());
+        assert!(idx.use_key("hot"));
+        assert!(idx.use_key("hot"));
+        idx.add("cold", 4).unwrap();
+        assert_eq!(idx.add("new", 4).unwrap(), vec!["cold".to_string()]);
+        assert_eq!(
+            idx.add("hot", 4).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            idx.add("huge", 11).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!((idx.used(), idx.len()), (8, 2));
     }
 
     #[test]

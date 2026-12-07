@@ -1,1 +1,4 @@
 *.events.jsonl
+# sampled sim outputs + generated sampled settings (user 12-07, D166): rebuild with temp/sim04c/run.sh / sim/tools/sampled_setting.py
+stat/*_sampled_*/
+setting/sampled/

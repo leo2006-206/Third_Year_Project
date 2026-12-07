@@ -92,9 +92,14 @@ pub fn write_csv(
         } else {
             bad += 1;
         }
+        let wait = if job.hit || job.site.is_none() {
+            0.0
+        } else {
+            to_ms(o.select.saturating_sub(job.arrive))
+        };
         let (worker, site_name, host, net, queue, asset, work, body, u) = match job.site {
             None => (
-                "cache".to_string(),
+                if job.hit { "cache" } else { "" }.to_string(),
                 String::new(),
                 String::new(),
                 0.0,
@@ -113,7 +118,8 @@ pub fn write_csv(
                     site.name.clone(),
                     site.host.clone(),
                     (setting.legs.req + setting.legs.head) * d + u,
-                    to_ms(o.start.saturating_sub(o.site_arrive)),
+                    // experiment schema (seq_bench.py): queue_ms = main wait + site queue
+                    wait + to_ms(o.start.saturating_sub(o.site_arrive)),
                     to_ms(o.asset_done.saturating_sub(o.start)),
                     to_ms(o.work_done.saturating_sub(o.asset_done)),
                     to_ms(job.times.body),
@@ -124,7 +130,7 @@ pub fn write_csv(
         let f = inf.stage_frac;
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},0,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4}",
             inf.idx,
             r0(inf.sched_ms),
             r0(inf.lag_ms),
@@ -135,6 +141,7 @@ pub fn write_csv(
             field(&worker),
             r0(net),
             r0(queue),
+            r0(wait),
             r0(asset),
             r0(work),
             r0(work * f[0]),
@@ -205,19 +212,28 @@ impl EventLog {
         }
     }
 
-    /// Every engine event (level full only).
+    /// Engine events: level full = every event; level requests = only the policy's decisions
+    /// (select / complete with a decision record) and parks. A decision record's fields are
+    /// merged into the line; `site` is always the setting's short site name.
     pub fn event(&mut self, t: &Trace) {
-        if self.level != LogLevel::Full {
+        let keep = match self.level {
+            LogLevel::Off => false,
+            LogLevel::Full => true,
+            LogLevel::Requests => t.detail.is_some() || t.event == "park",
+        };
+        if !keep {
             return;
         }
-        let v = serde_json::json!({
-            "t_us": t.t,
-            "ev": t.event,
-            "req": self.idx[t.job],
-            "site": t.site.map(|s| self.names[s].clone()),
-            "qlen": t.queue_len,
-        });
-        self.line(v);
+        let mut v = match &t.detail {
+            Some(serde_json::Value::Object(m)) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        v.insert("t_us".into(), t.t.into());
+        v.insert("ev".into(), t.event.into());
+        v.insert("req".into(), self.idx[t.job].into());
+        v.insert("site".into(), t.site.map(|s| self.names[s].clone()).into());
+        v.insert("qlen".into(), t.queue_len.into());
+        self.line(serde_json::Value::Object(v));
     }
 
     /// One line per request (levels requests + full).

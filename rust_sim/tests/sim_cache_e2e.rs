@@ -1,0 +1,164 @@
+//! Seam S1 (D162): the `sim` binary with the Slfu segment cache (at main) and the Alfu asset cache
+//! (per site), ticket 04f. Real behaviour (rust_server lib_segment.rs / offload_server.rs):
+//! segment hit = served at main (~4 ms, no LB call), a miss is added after its body is at main;
+//! asset cache = per site, per resource file: hits cost `hit_file_ms`, only missed files pay the
+//! network fetch, missed files are added. Both use rust_obm's CacheIndex (= PolicyCache policy).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("cache")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Paths /a (files s1 1 kB, s2 1 kB, v1 2 MB video; resp 2 MB) and /b (s1 + s3; resp 1 MB).
+/// Network e0 5, R 2, W 1 MB/RTT; body a0 1, rest 0. Work / U fixed.
+fn files(d: &Path) {
+    std::fs::write(
+        d.join("asset_paths.csv"),
+        "path,n_small,small_bytes,n_video,video_bytes,resp_bytes\n/a,2,2000,1,2000000,2000000\n/b,2,2000,0,0,1000000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("asset_files.csv"),
+        "path_idx,resource,bytes\n0,/s1,1000\n0,/s2,1000\n0,/v1,2000000\n1,/s1,1000\n1,/s3,1000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("network.toml"),
+        "[asset]\ne0_ms = 5.0\nr_rtt = 2.0\nw_mb_per_rtt = 1.0\n[body]\na0_ms = 1.0\na_rtt = 0.0\nb0_ms_per_mb = 0.0\nb_rtt_per_mb = 0.0\n",
+    )
+    .unwrap();
+}
+
+fn setting(d: &Path, hit_file_ms: f64) -> String {
+    let p = |f: &str| d.join(f).display().to_string();
+    format!(
+        "name = \"t\"\n[models.work]\nkind = \"fixed\"\nms = 100.0\n[models.u]\nkind = \"fixed\"\nms = 0.0\n\
+         [models.asset]\nkind = \"mechanistic\"\nnetwork = \"{}\"\npaths = \"{}\"\nfiles = \"{}\"\nhit_file_ms = {hit_file_ms}\n\
+         [models.body]\nkind = \"mechanistic\"\nnetwork = \"{}\"\npaths = \"{}\"\n\
+         [[site]]\nname = \"s1\"\nhost = \"h\"\nrtt_ms = 10.0\ndecode = \"gpu\"\nrender = \"gpu\"\nencode = \"cpu\"\ncpus = 4\nmachine = \"om\"\n",
+        p("network.toml"),
+        p("asset_paths.csv"),
+        p("asset_files.csv"),
+        p("network.toml"),
+        p("asset_paths.csv"),
+    )
+}
+
+struct Run {
+    ok: bool,
+    stderr: String,
+    csv: String,
+}
+
+fn run(d: &Path, features: &str, extra: &str, setting: &str, seq: &[(u32, &str)]) -> Run {
+    std::fs::write(
+        d.join("setup.toml"),
+        format!("lb = \"rr\"\nfeatures = \"{features}\"\n{extra}"),
+    )
+    .unwrap();
+    std::fs::write(d.join("setting.toml"), setting).unwrap();
+    let mut s = String::from("req_idx,t_ms,path\n");
+    for (i, (t, p)) in seq.iter().enumerate() {
+        s += &format!("{i},{t},{p}\n");
+    }
+    std::fs::write(d.join("seq.csv"), s).unwrap();
+    let out = d.join("out");
+    let o = Command::new(env!("CARGO_BIN_EXE_sim"))
+        .args(["--setup", d.join("setup.toml").to_str().unwrap()])
+        .args(["--setting", d.join("setting.toml").to_str().unwrap()])
+        .args(["--seq", d.join("seq.csv").to_str().unwrap()])
+        .args(["--seed", "1"])
+        .args(["--out", out.to_str().unwrap()])
+        .args(["--log-level", "off"])
+        .output()
+        .unwrap();
+    Run {
+        ok: o.status.success(),
+        stderr: String::from_utf8_lossy(&o.stderr).into(),
+        csv: std::fs::read_to_string(out.join(format!("rr_{features}_1.csv"))).unwrap_or_default(),
+    }
+}
+
+fn col(csv: &str, name: &str) -> Vec<String> {
+    let mut lines = csv.lines();
+    let h: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let i = h.iter().position(|c| *c == name).unwrap();
+    lines
+        .map(|l| l.split(',').nth(i).unwrap().to_string())
+        .collect()
+}
+
+const SEG: &str = "segment_cache_mib = 100\nsegment_cache_policy = \"lfu\"\n";
+const ASSET: &str = "asset_cache_mib = 50\nasset_cache_policy = \"lfu\"\n";
+
+#[test]
+fn segment_hit_is_served_at_main_after_the_first_miss_is_done() {
+    let d = dir("seg_hit");
+    files(&d);
+    // /a: leg 10 + asset 3 x (5 + 20) + 2 MB x 10 = 95 + work 100 + head 10.9 + body 1 = 216.9
+    // req 1 arrives at 100 (first not done: miss too, no coalescing), site_arrive 110, starts at
+    // site_free 205, done 411.9 -> 312; req 2 at 1000: hit (added at 216.9)
+    let r = run(
+        &d,
+        "Slfu",
+        SEG,
+        &setting(&d, 0.0),
+        &[(0, "/a"), (100, "/a"), (1000, "/a")],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(col(&r.csv, "worker"), ["s1", "s1", "cache"]);
+    assert_eq!(col(&r.csv, "latency_ms"), ["217", "312", "4"]);
+}
+
+#[test]
+fn segment_bigger_than_the_cache_is_never_cached() {
+    let d = dir("seg_big");
+    files(&d);
+    let small = "segment_cache_mib = 1\nsegment_cache_policy = \"lru\"\n";
+    let r = run(
+        &d,
+        "Slru",
+        small,
+        &setting(&d, 0.0),
+        &[(0, "/a"), (1000, "/a"), (2000, "/b"), (3000, "/b")],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    // /a = 2 MB > 1 MiB: never cached; /b = 1 MB fits
+    assert_eq!(col(&r.csv, "worker"), ["s1", "s1", "s1", "cache"]);
+}
+
+#[test]
+fn asset_cache_only_missed_files_pay() {
+    let d = dir("asset");
+    files(&d);
+    let r = run(
+        &d,
+        "Alfu",
+        ASSET,
+        &setting(&d, 2.0),
+        &[(0, "/a"), (1000, "/a"), (2000, "/b")],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    // req 0: all miss 95; req 1: 3 hits x 2 = 6; req 2: s1 hit 2 + s3 miss 25 = 27
+    assert_eq!(col(&r.csv, "asset_ms"), ["95", "6", "27"]);
+}
+
+#[test]
+fn asset_cache_needs_the_file_list() {
+    let d = dir("asset_nofiles");
+    files(&d);
+    let st = setting(&d, 0.0).replace(
+        &format!("files = \"{}\"\n", d.join("asset_files.csv").display()),
+        "",
+    );
+    let r = run(&d, "Alfu", ASSET, &st, &[(0, "/a")]);
+    assert!(!r.ok);
+    assert!(r.stderr.contains("files"), "{}", r.stderr);
+}
