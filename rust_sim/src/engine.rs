@@ -4,9 +4,12 @@
 //!   arrive at main --leg_req--> site_arrive -> FIFO site queue -> start -> asset -> work -> U
 //!   -> site_free (next job may start) --leg_head--> head at main --body--> done.
 //! Site busy = asset + work + U (ONE worker per site); legs and body do not block the site.
-//! Co-location: work is an AMOUNT drained at rate 1 / (1 + beta x n), n = other sites of the same
-//! host in their work phase, recomputed at every work start / end on the host; a rate change
-//! reschedules work_done with a new version, stale work_done events are skipped.
+//! Co-location (D171, option B): work is an AMOUNT drained at rate 1 / (1 + load), recomputed at every work start /
+//! end on the host (a rate change reschedules work_done with a new version, stale work_done events are skipped):
+//!   load(job on site i) = sum over the OTHER sites s of the host in their work phase of
+//!     beta_i (legacy count model, D169) + b_cpu_i x cores_s / host cores + b_gpu_i x [i and s render on the GPU] / host GPUs.
+//! Heat (machine busyness memory): at work start the amount is multiplied by 1 + heat_g_i x (h - h0)+, h = moving
+//! average over the last `heat_window` of the host's working cores / host cores (before the run = idle).
 //! A segment-cache hit is served at main after its own time, no site, no LB.
 //! Site choice (ticket 04): at arrival the engine asks a [`Router`] (trace: the real site;
 //! sim: the real rust_obm policy). `Park` = the policy holds the request at main (throttled);
@@ -85,12 +88,50 @@ impl Router for Forced {
     }
 }
 
+/// Co-location terms of one site (how much OTHER working sites of its host slow it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SiteColoc {
+    /// Legacy count model (D169): slowdown per other working same-host site.
+    pub beta: f64,
+    /// D171: slowdown per unit of host-core share used by the other working containers.
+    pub b_cpu: f64,
+    /// D171: slowdown per other GPU-rendering container (per host GPU), when this site renders on the GPU too.
+    pub b_gpu: f64,
+    /// D171: heat strength (per unit of moving-average host busyness above the threshold).
+    pub heat_g: f64,
+}
+
 /// Engine site description (from the sim setting).
 #[derive(Debug, Clone)]
 pub struct EngineSite {
     pub host: usize,
+    pub coloc: SiteColoc,
+    /// Container cores (D171 busyness weight).
+    pub cores: f64,
+    /// Renders (composition) on the host GPU.
+    pub gpu_render: bool,
     pub leg_req: Time,
     pub leg_head: Time,
+}
+
+/// Engine host (physical machine, D171).
+#[derive(Debug, Clone)]
+pub struct EngineHost {
+    pub cores: f64,
+    pub gpus: f64,
+    pub heat_window: Time,
+    pub heat_threshold: f64,
+}
+
+impl Default for EngineHost {
+    fn default() -> Self {
+        EngineHost {
+            cores: 1.0,
+            gpus: 1.0,
+            heat_window: 120 * 1000 * crate::des::MS,
+            heat_threshold: 0.0,
+        }
+    }
 }
 
 /// What happened to one request (all absolute sim times, microseconds).
@@ -108,6 +149,8 @@ pub struct Outcome {
     pub done: Time,
     /// Time-integral of (other same-host sites in work) over this job's work phase, in us.
     pub coloc_integral: f64,
+    /// Heat factor applied to this job's work amount at work start (1 = none).
+    pub heat: f64,
     pub finished: bool,
 }
 
@@ -207,7 +250,10 @@ struct WorkState {
 
 pub struct Engine {
     pub sites: Vec<EngineSite>,
-    pub beta: f64,
+    hosts: Vec<EngineHost>,
+    /// Per host: working cores now, and its step history (time, level from then) over the heat window.
+    level: Vec<f64>,
+    hist: Vec<VecDeque<(Time, f64)>>,
     jobs: Vec<Job>,
     out: Vec<Outcome>,
     site_state: Vec<SiteState>,
@@ -220,8 +266,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(sites: Vec<EngineSite>, beta: f64, jobs: Vec<Job>) -> Self {
+    /// `hosts[h]` = host h of `sites[*].host` (missing hosts get EngineHost::default: legacy model only).
+    pub fn new(sites: Vec<EngineSite>, mut hosts: Vec<EngineHost>, jobs: Vec<Job>) -> Self {
         let n_hosts = sites.iter().map(|s| s.host + 1).max().unwrap_or(0);
+        hosts.resize(n_hosts.max(hosts.len()), EngineHost::default());
         let n = jobs.len();
         let mut sim = Sim::new();
         for (j, job) in jobs.iter().enumerate() {
@@ -230,9 +278,11 @@ impl Engine {
         Engine {
             site_state: (0..sites.len()).map(|_| SiteState::default()).collect(),
             in_work: vec![vec![]; n_hosts],
+            level: vec![0.0; hosts.len()],
+            hist: vec![VecDeque::new(); hosts.len()],
+            hosts,
             parked: VecDeque::new(),
             sites,
-            beta,
             out: vec![Outcome::default(); n],
             work: vec![WorkState::default(); n],
             jobs,
@@ -351,9 +401,14 @@ impl Engine {
                 self.out[j].asset_done = now;
                 let h = self.sites[s].host;
                 self.advance_host(h, now);
+                let heat = 1.0
+                    + self.sites[s].coloc.heat_g
+                        * (self.busy_avg(h, now) - self.hosts[h].heat_threshold).max(0.0);
+                self.out[j].heat = heat;
                 self.in_work[h].push(j);
+                self.set_level(h, now, self.sites[s].cores);
                 self.work[j] = WorkState {
-                    remaining: self.jobs[j].times.work as f64,
+                    remaining: self.jobs[j].times.work as f64 * heat,
                     rate: 0.0, // forces a schedule in rerate
                     last: now,
                     version: self.work[j].version,
@@ -367,6 +422,7 @@ impl Engine {
                 let h = self.sites[s].host;
                 self.advance_host(h, now);
                 self.in_work[h].retain(|&x| x != j);
+                self.set_level(h, now, -self.sites[s].cores);
                 self.rerate_host(h, now);
                 self.sim.schedule(self.jobs[j].times.u, Event::SiteFree(j));
             }
@@ -425,12 +481,68 @@ impl Engine {
         }
     }
 
+    /// Change host h's working cores by `delta` at `now` (heat history).
+    fn set_level(&mut self, h: usize, now: Time, delta: f64) {
+        self.level[h] = (self.level[h] + delta).max(0.0);
+        let hist = &mut self.hist[h];
+        if hist.back().is_some_and(|&(t, _)| t == now) {
+            hist.pop_back();
+        }
+        hist.push_back((now, self.level[h]));
+        let lo = now.saturating_sub(self.hosts[h].heat_window);
+        while hist.len() > 1 && hist[1].0 <= lo {
+            hist.pop_front();
+        }
+    }
+
+    /// Moving average of host h's working cores over [now - window, now] / host cores.
+    fn busy_avg(&self, h: usize, now: Time) -> f64 {
+        let host = &self.hosts[h];
+        if host.heat_window == 0 {
+            return 0.0;
+        }
+        let lo = now.saturating_sub(host.heat_window);
+        let hist = &self.hist[h];
+        let mut area = 0.0;
+        for (k, &(t, lv)) in hist.iter().enumerate() {
+            let end = hist.get(k + 1).map_or(now, |n| n.0);
+            let a = t.max(lo);
+            if end > a {
+                area += (end - a) as f64 * lv;
+            }
+        }
+        area / host.heat_window as f64 / host.cores
+    }
+
+    /// Slowdown weight of a working site `s` on a job of site `i` (same host).
+    fn pair_load(&self, i: usize, s: usize) -> f64 {
+        let (si, ss) = (&self.sites[i], &self.sites[s]);
+        let host = &self.hosts[si.host];
+        let gpu = if si.gpu_render && ss.gpu_render {
+            1.0
+        } else {
+            0.0
+        };
+        si.coloc.beta + si.coloc.b_cpu * ss.cores / host.cores + si.coloc.b_gpu * gpu / host.gpus
+    }
+
     /// New rate for every work-phase job of host h; reschedule work_done where it changed.
     fn rerate_host(&mut self, h: usize, now: Time) {
         let n = self.in_work[h].len();
         let others = n.saturating_sub(1);
-        let rate = 1.0 / (1.0 + self.beta * others as f64);
-        for &j in &self.in_work[h] {
+        let busy: Vec<usize> = self.in_work[h]
+            .iter()
+            .map(|&j| self.jobs[j].site.expect("a work-phase job has a site"))
+            .collect();
+        for (a, &j) in self.in_work[h].iter().enumerate() {
+            let site = busy[a];
+            let load: f64 = busy
+                .iter()
+                .enumerate()
+                .filter(|&(b, _)| b != a)
+                .map(|(_, &s)| self.pair_load(site, s))
+                .sum();
+            let rate = 1.0 / (1.0 + load);
             let w = &mut self.work[j];
             w.others = others;
             if w.rate == rate {
@@ -447,5 +559,145 @@ impl Engine {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::des::MS;
+
+    fn job(idx: u64, arrive_ms: u64, site: usize, work_ms: u64) -> Job {
+        Job {
+            idx,
+            arrive: arrive_ms * MS,
+            hit: false,
+            site: Some(site),
+            times: JobTimes {
+                work: work_ms * MS,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn site(cores: f64, gpu_render: bool, coloc: SiteColoc) -> EngineSite {
+        EngineSite {
+            host: 0,
+            coloc,
+            cores,
+            gpu_render,
+            leg_req: 0,
+            leg_head: 0,
+        }
+    }
+
+    fn work_done_ms(sites: Vec<EngineSite>, host: EngineHost, jobs: Vec<Job>) -> Vec<f64> {
+        let (_, out) = Engine::new(sites, vec![host], jobs).run(&mut Forced, Time::MAX, |_| {});
+        out.iter().map(|o| o.work_done as f64 / MS as f64).collect()
+    }
+
+    fn host32() -> EngineHost {
+        EngineHost {
+            cores: 32.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn core_weighted_load() {
+        // A (4 cores) is slowed by B (8 cores): 3.2 x 8 / 32 = 0.8; B by A: 1.6 x 4 / 32 = 0.2.
+        // B done at 1200 ms; A did 1200 / 1.8 = 666.67 ms by then, the rest alone -> 1533.33 ms.
+        let a = site(
+            4.0,
+            false,
+            SiteColoc {
+                b_cpu: 3.2,
+                ..Default::default()
+            },
+        );
+        let b = site(
+            8.0,
+            false,
+            SiteColoc {
+                b_cpu: 1.6,
+                ..Default::default()
+            },
+        );
+        let d = work_done_ms(
+            vec![a, b],
+            host32(),
+            vec![job(0, 0, 0, 1000), job(1, 0, 1, 1000)],
+        );
+        assert!((d[0] - 1533.333).abs() < 0.01, "{d:?}");
+        assert!((d[1] - 1200.0).abs() < 0.01, "{d:?}");
+    }
+
+    #[test]
+    fn gpu_share_only_between_gpu_renderers() {
+        let c = SiteColoc {
+            b_gpu: 0.5,
+            ..Default::default()
+        };
+        let d = work_done_ms(
+            vec![
+                site(4.0, true, c.clone()),
+                site(4.0, true, c.clone()),
+                site(2.0, false, c),
+            ],
+            host32(),
+            vec![job(0, 0, 0, 1000), job(1, 0, 1, 1000), job(2, 0, 2, 1000)],
+        );
+        // the two GPU renderers slow each other by 0.5; the cpu-render site is not slowed and does not slow them
+        assert!(
+            (d[0] - 1500.0).abs() < 0.01 && (d[1] - 1500.0).abs() < 0.01,
+            "{d:?}"
+        );
+        assert!((d[2] - 1000.0).abs() < 0.01, "{d:?}");
+    }
+
+    #[test]
+    fn heat_from_moving_average_at_work_start() {
+        // 1 s window, threshold 0, g 1, site 16 of 32 cores: job 0 starts idle (x1, done 1000 ms);
+        // job 1 starts at 1000 ms after 1 s at 16 / 32 busy -> x1.5 -> done at 2500 ms.
+        let host = EngineHost {
+            cores: 32.0,
+            heat_window: 1000 * MS,
+            heat_threshold: 0.0,
+            ..Default::default()
+        };
+        let a = site(
+            16.0,
+            false,
+            SiteColoc {
+                heat_g: 1.0,
+                ..Default::default()
+            },
+        );
+        let d = work_done_ms(
+            vec![a],
+            host,
+            vec![job(0, 0, 0, 1000), job(1, 1000, 0, 1000)],
+        );
+        assert!(
+            (d[0] - 1000.0).abs() < 0.01 && (d[1] - 2500.0).abs() < 0.01,
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_count_model_unchanged() {
+        let c = SiteColoc {
+            beta: 0.5,
+            ..Default::default()
+        };
+        let d = work_done_ms(
+            vec![site(1.0, false, c.clone()), site(1.0, false, c)],
+            EngineHost::default(),
+            vec![job(0, 0, 0, 1000), job(1, 0, 1, 1000)],
+        );
+        assert!(
+            (d[0] - 1500.0).abs() < 0.01 && (d[1] - 1500.0).abs() < 0.01,
+            "{d:?}"
+        );
     }
 }

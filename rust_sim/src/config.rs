@@ -119,8 +119,37 @@ pub struct Site {
     pub render: String,
     pub encode: String,
     pub cpus: u32,
-    /// Hardware class: row key of the factor table [machine, backend] (D160 Q23).
+    /// Hardware class: row key of the factor table [machine, backend] (D160 Q23) and of the
+    /// co-location table [machine, tier] (D169).
     pub machine: String,
+    /// Explicit co-location beta of this site (D169 legacy count model): wins over the coloc table; the way to
+    /// run an unmeasured machine (state a range, run both ends = sensitivity band).
+    #[serde(default)]
+    pub beta: Option<f64>,
+    /// D171 explicit overrides (win over coloc.csv / machine_busy.csv): b_cpu, b_gpu, heat_g.
+    #[serde(default)]
+    pub b_cpu: Option<f64>,
+    #[serde(default)]
+    pub b_gpu: Option<f64>,
+    #[serde(default)]
+    pub heat_g: Option<f64>,
+}
+
+/// One physical machine (D171): the `host` of the sites; a modelling abstraction, not a hardware target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Host {
+    pub name: String,
+    /// Hardware threads the containers share (container cores / host cores = busyness).
+    pub cores: f64,
+    #[serde(default = "one")]
+    pub gpus: f64,
+    /// Placeholder (D170): container cores may add up to overcommit x cores. Only 1 (no overcommit) for now.
+    #[serde(default = "one")]
+    pub overcommit: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 impl Site {
@@ -179,6 +208,9 @@ pub struct Setting {
     pub timeouts: Timeouts,
     #[serde(default)]
     pub models: Models,
+    /// Physical machines (D171); required when the work model has the busyness tables.
+    #[serde(default)]
+    pub host: Vec<Host>,
     pub site: Vec<Site>,
 }
 
@@ -198,6 +230,41 @@ impl Setting {
             }
             if s.rtt_ms < 0.0 {
                 return Err(format!("site '{}': rtt_ms < 0", s.name));
+            }
+            if s.beta.is_some_and(|b| b < 0.0) {
+                return Err(format!("site '{}': beta < 0", s.name));
+            }
+            for (k, v) in [("b_cpu", s.b_cpu), ("b_gpu", s.b_gpu), ("heat_g", s.heat_g)] {
+                if v.is_some_and(|b| b < 0.0 || !b.is_finite()) {
+                    return Err(format!("site '{}': {k} must be >= 0", s.name));
+                }
+            }
+        }
+        let mut hosts = std::collections::BTreeSet::new();
+        for h in &self.host {
+            if !hosts.insert(h.name.as_str()) {
+                return Err(format!("duplicate host name '{}'", h.name));
+            }
+            if !(h.cores > 0.0 && h.gpus > 0.0) {
+                return Err(format!("host '{}': cores and gpus must be > 0", h.name));
+            }
+            if h.overcommit != 1.0 {
+                return Err(format!(
+                    "host '{}': overcommit {} not supported yet (placeholder, D170: 1 to 1)",
+                    h.name, h.overcommit
+                ));
+            }
+            let used: f64 = self
+                .site
+                .iter()
+                .filter(|s| s.host == h.name)
+                .map(|s| s.cpus as f64)
+                .sum();
+            if used > h.cores * h.overcommit {
+                return Err(format!(
+                    "host '{}': its sites use {used} cores > {} x overcommit {}",
+                    h.name, h.cores, h.overcommit
+                ));
             }
         }
         if self.beta < 0.0 {

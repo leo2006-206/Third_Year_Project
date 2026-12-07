@@ -25,6 +25,7 @@ for p in (str(SIM_TRAIN_DIR), str(STAT_PREDICT_DIR)):
 from data import (  # noqa: E402
     INCLUDED_DATASETS,
     classify_run,
+    compute_busy,
     compute_keff,
     discover_run_csvs,
     machine_of_worker,
@@ -36,6 +37,8 @@ from network_model import (  # noqa: E402
     fit_asset_params,
     fit_body_params,
     fit_legs_rtt,
+    is_next_segment,
+    parse_asset_requests,
     parse_asset_site_log,
 )
 from work_model import (  # noqa: E402
@@ -78,6 +81,28 @@ class TestDataHygiene(unittest.TestCase):
         np.testing.assert_allclose(k, [1.5, 1.0, 1.5, 0.0], atol=1e-9)
         self.assertEqual(list(machines), ["om", "om", "om", "rs"])
         self.assertEqual(list(ports), ["7010", "7020", "7030", "7010"])
+
+    def test_compute_busy_core_weighted_gpu_share_and_heat(self):
+        """D171: same 4 requests as above; cores om 4 / 8 / 2, 7010 + 7020 render on the GPU (2 s heat window)."""
+        df = pd.DataFrame(
+            {
+                "worker": ["obm-offload-om1:7010", "obm-offload-om2:7020", "obm-offload-om3:7030", "10.10.0.2:7010"],
+                "send_epoch_ms": [970.0, 1970.0, 970.0, 940.0],
+                "wait_ms": [0.0] * 4,
+                "queue_ms": [0.0] * 4,
+                "asset_ms": [0.0] * 4,
+                "work_ms": [2000.0] * 4,
+            }
+        )
+        _, machines, ports = compute_keff(df, d_om=30.0, d_rs=60.0)
+        cores = np.array([4.0, 8.0, 2.0, 4.0])
+        gpu = np.array([True, True, False, True])
+        u_cpu, u_gpu, heat = compute_busy(df, machines, ports, cores, gpu, 30.0, 60.0, window_s=2.0)
+        # req0: 1000 ms x 8 cores (req1) + 2000 x 2 (req2) over 2000 ms / 32 cores
+        np.testing.assert_allclose(u_cpu, [12000 / 2000 / 32, 6000 / 2000 / 32, 16000 / 2000 / 32, 0.0], atol=1e-12)
+        np.testing.assert_allclose(u_gpu, [0.5, 0.5, 0.0, 0.0], atol=1e-12)
+        # req1 starts at 2000: window [0, 2000] holds req0 1000 ms x 4 + req2 1000 ms x 2
+        np.testing.assert_allclose(heat, [0.0, 6000 / 2000 / 32, 0.0, 0.0], atol=1e-12)
 
     def test_classify_run_holdout_and_exclusions(self):
         with tempfile.TemporaryDirectory() as td:
@@ -133,9 +158,11 @@ class TestDataHygiene(unittest.TestCase):
 
 class TestWorkModelRecovery(unittest.TestCase):
     def test_joint_beta_factor_coef_recovery(self):
-        """Synthetic data with known beta, per-(stage, backend) factors, and linear stage coefs."""
+        """Synthetic data with known D171 co-location (b_cpu, b_gpu, heat g), per-(stage, backend) factors, linear stage coefs."""
         rng = np.random.default_rng(123)
-        true_beta = 0.12
+        true_bcpu = {"om": 1.4, "rs": 0.6}  # per (machine, tier), same for both tiers here
+        true_bgpu = {"om": 0.15, "rs": 0.10}
+        true_heat = {"om": 0.0, "rs": 0.30}
         true_factors = {
             ("om", "decode", "gpu"): 1.0,
             ("rs", "decode", "gpu"): 0.70,
@@ -181,8 +208,10 @@ class TestWorkModelRecovery(unittest.TestCase):
                 for p in paths:
                     f = feat_map[p]
                     for _ in range(8):
-                        k_eff = float(rng.uniform(0.0, 2.0))
-                        coloc = 1.0 + true_beta * k_eff
+                        u_cpu = float(rng.uniform(0.0, 0.4))
+                        u_gpu = float(rng.uniform(0.0, 1.0)) if (tier == "gpu" and rng.uniform() < 0.6) else 0.0
+                        heat = float(rng.uniform(0.0, 0.45))
+                        coloc = (1.0 + true_bcpu[mach] * u_cpu + true_bgpu[mach] * u_gpu) * (1.0 + true_heat[mach] * max(heat - 0.15, 0.0))
                         sf = f["seg_frac"]
                         noise = float(np.exp(rng.normal(0.0, 0.01)))
                         t_dec = (0.05 + 0.15 * f["n_video"] + 0.45 * f["dec_mpix"] + 0.02 * f["dec_mbps"]) * sf * true_factors[(mach, "decode", dec_b)] * coloc * noise
@@ -199,7 +228,10 @@ class TestWorkModelRecovery(unittest.TestCase):
                                 "render": ren_b,
                                 "encode": enc_b,
                                 "tier": tier,
-                                "k_eff": k_eff,
+                                "k_eff": 0.0,
+                                "u_cpu": u_cpu,
+                                "u_gpu": u_gpu,
+                                "heat": heat,
                                 "t_decode": t_dec,
                                 "t_render": t_ren,
                                 "t_encode": t_enc,
@@ -211,8 +243,13 @@ class TestWorkModelRecovery(unittest.TestCase):
         feat_matrix = np.array([[feat_map[p][c] for c in feat_names] for p in df["path"]], dtype=np.float64)
         col_idx = {c: i for i, c in enumerate(feat_names)}
 
-        wm = fit_work_model(df, feat_matrix, col_idx, ref_machine="om")
-        self.assertAlmostEqual(wm.beta, true_beta, delta=0.005)
+        wm = fit_work_model(df, feat_matrix, col_idx, ref_machine="om", min_coloc_n=100, min_gpu_n=50)
+        for (m, t), (b, n, src) in wm.coloc.items():
+            self.assertEqual(src, "fit")
+            self.assertAlmostEqual(b, true_bcpu[m], delta=0.08, msg=f"b_cpu {m} {t}")
+        for m in ("om", "rs"):
+            self.assertAlmostEqual(wm.b_gpu[m], true_bgpu[m], delta=0.03, msg=f"b_gpu {m}")
+            self.assertAlmostEqual(wm.heat_g[m], true_heat[m], delta=0.06, msg=f"heat_g {m}")
         for key, true_f in true_factors.items():
             self.assertAlmostEqual(wm.factors[key], true_f, delta=0.02, msg=f"factor {key}")
         self.assertAlmostEqual(wm.cost_model.coef["decode|gpu"]["dec_mpix"], 0.45, delta=0.02)
@@ -248,6 +285,14 @@ class TestWorkOffsets(unittest.TestCase):
     P1 = "/offload/show/f1.json/60/70/1280/720/race/landscape/4/race|race/driver|Sam"
     P2 = "/offload/show/f1.json/80/90/1280/720/race/landscape/4/race|race/driver|Sam"  # same layout as P1
     P3 = "/offload/show/x.json/0/10/1280/720/race/portrait/1/race|race"  # same view only
+
+    def test_prefetch_runs_flagged(self):
+        root = Path("/x/stat")
+        d = root / "sitefix" / "seed2037" / "run_a1.2_c1"
+        for name, want in (("mct_SlfuAlfuP_1.csv", True), ("mct_SlfuAlfuCP_2.csv", True), ("mct_P_1.csv", True),
+                           ("mct_AlfuC_1.csv", False), ("mct_PSC11_1.csv", False), ("mct_PSC0.5-0.5_1.csv", False),
+                           ("mct_none_1.csv", False), ("mct_const_flat_SlfuAlfu_1.csv", False)):
+            self.assertEqual(classify_run(d / name, root).is_prefetch, want, name)
 
     def test_all_data_makes_holdout_train(self):
         import data as data_mod
@@ -309,13 +354,17 @@ class TestWorkOffsets(unittest.TestCase):
         wr = self._fit()
         wm = fit_work_model.__globals__["WorkModelResult"](
             cost_model=fit_work_model.__globals__["CostModel"](coef={}, machine_factor={"om": 1.0}),
-            factors={}, beta=0.1, train_log_rmse=0.0, ref_machine="om", weight_mode="irls",
+            factors={}, beta=0.1, coloc={("om", "gpu"): (0.2, 9, "fit")}, train_log_rmse=0.0, ref_machine="om", weight_mode="irls",
+            b_gpu={"om": 0.12}, heat_g={"om": 0.0, "rs": 0.2},
         )
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "residual.csv").write_text("stale")
             export_work_models(Path(td), wm, wr)
             self.assertFalse((Path(td) / "residual.csv").exists())
-            _, wr2 = load_exported_work_model(Path(td))
+            wm2, wr2 = load_exported_work_model(Path(td))
+        self.assertAlmostEqual(wm2.coloc[("om", "gpu")][0], 0.2)
+        self.assertAlmostEqual(wm2.heat_g["rs"], 0.2)
+        self.assertAlmostEqual(wm2.b_gpu["om"], 0.12)
         for p in (self.P1, self.P2, self.P3):
             self.assertAlmostEqual(wr2.factor(p, "gpu"), wr.factor(p, "gpu"), places=5)
 
@@ -344,32 +393,81 @@ class TestNetworkModelRecovery(unittest.TestCase):
             self.assertEqual(len(items), 3)
             self.assertEqual(items[2], (2500000, "/assets/f1/race_0_10.h264"))
 
+    def test_parse_asset_requests_and_next_segment(self):
+        log = "\n".join(
+            [
+                "request '/offload/show/f1.json/10/20/1280/720/race/landscape/4/race%7Crace' arrived",
+                "[12:00:01.000]\t[ASSET] added 1200 B | /shows/f1.json",
+                "[12:00:01.066]\t[ASSET] added 800 B | /assets/icon.png",
+                "[12:00:01.070]\t[ASSET] hit 800 B | /assets/icon.png",
+                "[12:00:01.200]\t[ASSET] added 2500000 B | /assets/f1_seg_10_20.h264",
+                "request done took 500ms (queue: 0ms, asset: 200ms, work: 300ms)",
+                "[12:00:01.400]\t[ASSET] added 2600000 B | /assets/f1_seg_20_30.h264",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mct_Alfu_1_site_om1.log"
+            p.write_text(log)
+            reqs = parse_asset_requests(p)
+        self.assertEqual(len(reqs), 1)
+        items = reqs[0]["items"]
+        self.assertEqual([i[0] for i in items], ["added", "added", "hit", "added", "added"])
+        self.assertEqual(items[1][3] - items[0][3], 66)
+        self.assertEqual([i[4] for i in items], [False, False, False, False, True])  # last one after 'took'
+        self.assertEqual(reqs[0]["asset_ms"], 200)
+        path = reqs[0]["path"]
+        self.assertFalse(is_next_segment(path, "/assets/f1_seg_10_20.h264"))
+        self.assertTrue(is_next_segment(path, "/assets/f1_seg_20_30.h264"))
+        self.assertFalse(is_next_segment(path, "/shows/f1.json"))
+
+    def test_catalog_drops_files_of_the_previous_request(self):
+        """An async add of the PREVIOUS request logged after this 'arrived' line must not join this path's list."""
+        from network_model import build_asset_catalog
+        pa = "/offload/show/a.json/10/20/1280/720/race/landscape/1/race%7Crace"
+        req = lambda extra: "\n".join(
+            [f"request '{pa}' arrived", "[12:00:01.000]\t[ASSET] added 1200 B | /shows/a.json"] + extra
+            + ["[12:00:01.300]\t[ASSET] added 2500000 B | /assets/a_seg_10_20.h264", "request done took 300ms (queue: 0ms, asset: 300ms, work: 1ms)"])
+        log = "\n".join([req(["[12:00:01.100]\t[ASSET] added 9000000 B | /assets/other_seg_80_90.h264"]), req([]), req([])])
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "stat" / "sitefix" / "seed2037" / "run_a1.2_c1"
+            d.mkdir(parents=True)
+            (d / "mct_Alfu_1_site_om1.log").write_text(log)
+            (d / "mct_Alfu_1.csv").write_text("status,size_bytes,path\n200,100,/x\n")
+            cat, files, reqs = build_asset_catalog(Path(td) / "stat")
+        self.assertEqual(sorted(r for _, r, _ in files[cat.path[0]]), ["/assets/a_seg_10_20.h264", "/shows/a.json"])
+        self.assertEqual(list(reqs.n_miss), [2, 2, 2])
+
     def test_mechanistic_network_recovery(self):
         rng = np.random.default_rng(99)
-        true_e0, true_R, true_W = 7.2, 2.0, 2.2
+        true = {"q0_ms": 50.0, "q1_rtt": 7.0, "e0_ms": 6.0, "r_rtt": 1.3, "v1_rtt_per_mb": 0.7, "v2_rtt2_per_mb": 0.0033}
+        nocache_rtt = 10.0  # no-cache rows pay this many extra RTTs per request (cache-run requests do not)
         true_legs = 2.09
         true_a0, true_ar, true_b0, true_br = 3.0, 5.0, 4.0, 3.2
+
+        def asset_of(nf, vmb, d):
+            return true["q0_ms"] + true["q1_rtt"] * d + nf * (true["e0_ms"] + true["r_rtt"] * d) + vmb * (true["v1_rtt_per_mb"] * d + true["v2_rtt2_per_mb"] * d * d)
 
         rows = []
         for d in (0.0, 10.0, 30.0, 60.0, 100.0, 200.0):
             for _ in range(150):
-                ns = int(rng.integers(10, 30))
-                nv = int(rng.integers(1, 6))
-                nf = ns + nv
+                nf = float(rng.integers(10, 30))
                 v_mb = float(rng.uniform(2.0, 20.0))
                 r_mb = float(rng.uniform(1.0, 6.0))
                 noise = float(np.exp(rng.normal(0.0, 0.02)))
-                asset = (nf * (true_e0 + true_R * d) + v_mb * d / true_W) * noise
                 u = 20.0 if rng.random() > 0.3 else 170.0
                 net = true_legs * d + u + float(rng.normal(0.0, 1.0))
                 body = (true_a0 + true_ar * d + (true_b0 + true_br * d) * r_mb) * noise
-                rows.append((d, nf, ns, nv, v_mb, r_mb, asset, net, body))
+                rows.append((d, nf, nf, 1, v_mb, r_mb, (asset_of(nf, v_mb, d) + nocache_rtt * d) * noise, net, body))
         df = pd.DataFrame(rows, columns=["d", "n_files", "n_small", "n_video", "video_MB", "resp_MB", "asset_ms", "net_ms", "client_net_ms"])
-
-        ap = fit_asset_params(df)
-        self.assertAlmostEqual(ap["e0_ms"], true_e0, delta=0.3)
-        self.assertAlmostEqual(ap["r_rtt"], true_R, delta=0.1)
-        self.assertAlmostEqual(ap["w_mb_per_rtt"], true_W, delta=0.2)
+        creq = []
+        for d in (30.0, 60.0, 100.0):  # cache-run requests: few misses, some video
+            for _ in range(300):
+                nm = float(rng.integers(0, 12)); vmb = float(rng.uniform(0.0, 8.0)) * (nm > 0)
+                creq.append((d, "train", nm, 5.0, vmb, asset_of(nm, vmb, d) * float(np.exp(rng.normal(0.0, 0.02)))))
+        ap = fit_asset_params(df, pd.DataFrame(creq, columns=["rtt", "split", "n_miss", "n_hit", "video_MB", "asset_ms"]))
+        for k, v in true.items():
+            self.assertAlmostEqual(ap[k] / v, 1.0, delta=0.08, msg=k)
+        self.assertAlmostEqual(ap["nocache_rtt"], nocache_rtt, delta=1.0)
 
         legs = fit_legs_rtt(df)
         self.assertAlmostEqual(legs["total_rtt"], true_legs, delta=0.05)
@@ -404,6 +502,8 @@ class TestExportedModelArtifacts(unittest.TestCase):
             "offset_layout.csv",
             "offset_view.csv",
             "residual_within.csv",
+            "coloc.csv",
+            "machine_busy.csv",
             "asset_paths.csv",
             "network.toml",
             "u_table.csv",
@@ -479,7 +579,7 @@ class TestExportedModelArtifacts(unittest.TestCase):
         df = pd.read_csv(self.MODEL_DIR / "asset_paths.csv")
         self.assertEqual(
             list(df.columns),
-            ["path", "n_small", "small_bytes", "n_video", "video_bytes", "resp_bytes"],
+            ["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes"],
         )
         self.assertGreaterEqual(len(df), 888)
         self.assertTrue(df["path"].is_unique)
@@ -488,11 +588,12 @@ class TestExportedModelArtifacts(unittest.TestCase):
 
         # Companion asset_files.csv must match asset_paths.csv counts and bounds
         af = pd.read_csv(self.MODEL_DIR / "asset_files.csv")
-        self.assertEqual(list(af.columns), ["path_idx", "resource", "bytes"])
+        self.assertEqual(list(af.columns), ["path_idx", "resource", "bytes", "next"])
         self.assertEqual(int(af["path_idx"].min()), 0)
         self.assertEqual(int(af["path_idx"].max()), len(df) - 1)
-        counts = af.groupby("path_idx").size()
+        counts = af[af["next"] == 0].groupby("path_idx").size()
         expected = (df["n_small"] + df["n_video"]).to_numpy()
+        np.testing.assert_array_equal(af[af["next"] == 1].groupby("path_idx").size().reindex(range(len(df)), fill_value=0).to_numpy(), df["n_next"].to_numpy())
         np.testing.assert_array_equal(counts.reindex(range(len(df))).to_numpy(), expected)
 
     def test_network_toml_and_u_table(self):
@@ -501,7 +602,8 @@ class TestExportedModelArtifacts(unittest.TestCase):
             self.assertIn(sec, cfg)
         self.assertGreater(cfg["asset"]["e0_ms"], 0.0)
         self.assertGreater(cfg["asset"]["r_rtt"], 1.0)
-        self.assertGreater(cfg["asset"]["w_mb_per_rtt"], 0.5)
+        for k in ("q0_ms", "q1_rtt", "v1_rtt_per_mb", "v2_rtt2_per_mb"):
+            self.assertGreaterEqual(cfg["asset"][k], 0.0)
         self.assertTrue(1.9 <= cfg["legs"]["total_rtt"] <= 2.3)
         self.assertGreater(cfg["body"]["a_rtt"], 0.0)
         self.assertGreater(cfg["body"]["b_rtt_per_mb"], 0.0)
@@ -516,7 +618,7 @@ class TestExportedModelArtifacts(unittest.TestCase):
 
     def test_report_contains_holdout_tiers(self):
         txt = (self.MODEL_DIR / "report.txt").read_text()
-        for tok in ("gpu", "llvm", "cpu", "p50", "p90", "p99", "beta"):
+        for tok in ("gpu", "llvm", "cpu", "p50", "p90", "p99", "b_cpu", "heat_g"):
             self.assertIn(tok, txt)
 
 

@@ -31,7 +31,7 @@ pub struct ReqInfo {
 }
 
 pub const EXPERIMENT_COLS: &str = "req_idx,sched_ms,lag_ms,ttfb_ms,latency_ms,status,size_bytes,worker,net_ms,queue_ms,wait_ms,asset_ms,work_ms,decode_ms,render_ms,encode_ms,client_net_ms,send_epoch_ms,error,path";
-pub const SIM_COLS: &str = "site,host,arrive_us,site_arrive_us,start_us,asset_done_us,work_done_us,site_free_us,done_us,u_ms,k_eff";
+pub const SIM_COLS: &str = "site,host,arrive_us,site_arrive_us,start_us,asset_done_us,work_done_us,site_free_us,done_us,u_ms,k_eff,heat";
 
 pub struct RunFiles {
     pub csv: PathBuf,
@@ -130,7 +130,7 @@ pub fn write_csv(
         let f = inf.stage_frac;
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4}",
             inf.idx,
             r0(inf.sched_ms),
             r0(inf.lag_ms),
@@ -162,6 +162,7 @@ pub fn write_csv(
             o.done,
             u,
             o.k_eff(),
+            o.heat,
         )
         .map_err(io)?;
     }
@@ -255,6 +256,7 @@ impl EventLog {
                 "done_us": o.done,
                 "finished": o.finished,
                 "k_eff": o.k_eff(),
+                "heat": o.heat,
             });
             self.line(v);
         }

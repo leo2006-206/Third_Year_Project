@@ -12,14 +12,18 @@
 //!   site's tier (empirical inverse CDF, or lognormal for thin tiers). Offset (D167) = first of
 //!   (path, tier) -> (layout, tier) -> (view, tier) -> 1.0 (layout = path minus
 //!   /offload/show/<show>/<t0>/<t1>/, view = 9th '/' part). The co-location (1 + beta k) is applied
-//!   by the engine (setting.beta). Same formula as sim_train/work_model.py _predict_uncoloc x
-//!   WorkResidual.factor x sample_from_residual_table.
-//! - asset `mechanistic`: `network` (network.toml [asset]), `paths` (asset_paths.csv):
-//!   (n_small + n_video) x (e0 + R x RTT) + video MB x RTT / W (deterministic; mean fit).
-//!   Optional `files` (asset_files.csv) + `hit_file_ms`: per-resource list for the Alfu asset cache;
-//!   a missed file costs e0 + R x RTT (+ MB x RTT / W if >= 100 kB, sim_train SMALL_THRESHOLD_BYTES),
-//!   a hit costs hit_file_ms (Dana still requests it, the site serves it from disk). Sum over all
-//!   files = the formula above.
+//!   by the engine with a PER-SITE beta (D169, Models::site_betas): [[site]] beta if set, else the
+//!   work slot's `coloc` table (coloc.csv, [machine, tier] -> beta; a site whose cell is missing is an
+//!   error, never a silent default), else setting.beta. Same formula as
+//!   sim_train/work_model.py _predict_uncoloc x WorkResidual.factor x sample_from_residual_table.
+//! - asset `mechanistic` (D169, per file): `network` (network.toml [asset]), `paths` (asset_paths.csv,
+//!   the request's OWN segment files): q0 + q1 RTT (per request) + n_fetch x (e0 + R x RTT) + video MB
+//!   x (v1 RTT + v2 RTT^2) + nocache_rtt x RTT, n_fetch = own files + duplicate asks (deterministic;
+//!   mean fit; nocache_rtt = extra RTTs a no-cache site pays per request). Optional
+//!   `files` (asset_files.csv) + `hit_file_ms`: per-resource list for the Alfu asset cache: q0 + q1 RTT
+//!   always, a missed own file e0 + R x RTT (+ MB x (v1 RTT + v2 RTT^2) if >= 100 kB, sim_train
+//!   SMALL_THRESHOLD_BYTES), a hit hit_file_ms; duplicate asks are hits (not listed); next-segment
+//!   files (next = 1) are fetched during the render: they fill the cache but cost no asset time.
 //! - body `mechanistic`: network.toml [body]: (a0 + a_rtt x RTT) + (b0 + b_rtt x RTT) x resp MB.
 //! - u `table`: `table` (u_table.csv): quantile draw at the site RTT, linear between the two
 //!   nearest table RTTs (clamped outside).
@@ -27,7 +31,7 @@
 use crate::config::{Setting, Slot};
 use crate::csvio::Table;
 use crate::des::from_ms;
-use crate::engine::JobTimes;
+use crate::engine::{JobTimes, SiteColoc};
 use crate::seed::Seeds;
 use crate::seq::SeqReq;
 use rand_core::Rng;
@@ -120,6 +124,7 @@ fn need(m: &BTreeMap<String, f64>, path: &str, k: &str) -> Result<f64, String> {
 /// Per-path asset summary (asset_paths.csv).
 #[derive(Clone, Copy)]
 struct PathAssets {
+    /// Fetches without a cache: own files (small + video) + duplicate asks (fetched again).
     n_files: f64,
     video_mb: f64,
     resp_bytes: u64,
@@ -135,7 +140,7 @@ fn read_asset_paths(path: &str) -> Result<(HashMap<String, PathAssets>, Vec<Stri
         m.insert(
             t.str(r, "path")?.to_string(),
             PathAssets {
-                n_files: t.f64(r, "n_small")? + t.f64(r, "n_video")?,
+                n_files: t.f64(r, "n_small")? + t.f64(r, "n_video")? + t.f64(r, "n_dup")?,
                 video_mb: t.f64(r, "video_bytes")? / 1e6,
                 resp_bytes: t.f64(r, "resp_bytes")?.round().max(0.0) as u64,
             },
@@ -147,21 +152,42 @@ fn read_asset_paths(path: &str) -> Result<(HashMap<String, PathAssets>, Vec<Stri
 /// Video threshold of the network fit (stat_predict/sim_train/network_model.py).
 const SMALL_THRESHOLD_BYTES: u64 = 100_000;
 
-/// asset_files.csv -> per path: [(resource, bytes)].
-fn read_asset_files(
-    path: &str,
-    order: &[String],
-) -> Result<HashMap<String, Vec<(String, u64)>>, String> {
+/// (machine, tier) -> co-location slope (coloc.csv): column `beta` = D169 legacy count model, column
+/// `b_cpu` = D171 core-weighted busyness (needs machine_busy.csv + [[host]] cores).
+struct ColocTable {
+    busy: bool,
+    m: HashMap<(String, String), f64>,
+}
+
+/// Per-site co-location terms + the machine busyness rows (None = legacy / no busyness tables).
+pub type SiteColocs = (Vec<SiteColoc>, Option<HashMap<String, MachineBusy>>);
+
+/// machine_busy.csv row (D171): GPU-share slope, heat strength, heat window (s) and threshold.
+#[derive(Debug, Clone, Copy)]
+pub struct MachineBusy {
+    pub b_gpu: f64,
+    pub heat_g: f64,
+    pub heat_window_s: f64,
+    pub heat_threshold: f64,
+}
+
+/// One asset_files.csv row: resource, bytes, next-segment file (cache fill only, no asset time).
+type FileRow = (String, u64, bool);
+
+/// asset_files.csv -> per path: [(resource, bytes, next)].
+fn read_asset_files(path: &str, order: &[String]) -> Result<HashMap<String, Vec<FileRow>>, String> {
     let t = Table::read(Path::new(path))?;
-    let mut m: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    let mut m: HashMap<String, Vec<FileRow>> = HashMap::new();
     for r in 0..t.rows.len() {
         let i = t.u64(r, "path_idx")? as usize;
         let p = order
             .get(i)
             .ok_or(format!("{path}: path_idx {i} not in the path table"))?;
-        m.entry(p.clone())
-            .or_default()
-            .push((t.str(r, "resource")?.to_string(), t.u64(r, "bytes")?));
+        m.entry(p.clone()).or_default().push((
+            t.str(r, "resource")?.to_string(),
+            t.u64(r, "bytes")?,
+            t.u64(r, "next")? == 1,
+        ));
     }
     Ok(m)
 }
@@ -201,6 +227,10 @@ struct WorkModel {
     residuals: Vec<Residual>,
     /// D167 offsets per level (path, layout, view): tier -> key -> factor.
     offsets: [HashMap<String, HashMap<String, f64>>; 3],
+    /// D169 / D171 co-location table (file, table), if the slot names one (`coloc`).
+    coloc: Option<(String, ColocTable)>,
+    /// D171 per-machine busyness terms (file, machine -> terms), slot param `busy`.
+    busy: Option<(String, HashMap<String, MachineBusy>)>,
 }
 
 /// Path minus `/offload/show/<show>/<t0>/<t1>/` (sim_train work_model.path_layout); "" if shorter.
@@ -255,6 +285,57 @@ impl WorkModel {
             return Err("work: 'residual' (pooled table) was removed (D167): use offset / offset_layout / offset_view + within".into());
         }
         let res_p = param_str("work", slot, "within")?;
+        let coloc = match slot.params.get("coloc") {
+            None => None,
+            Some(_) => {
+                let p = param_str("work", slot, "coloc")?;
+                let t = Table::read(Path::new(p))?;
+                let busy = t.col("b_cpu").is_ok();
+                let key = if busy { "b_cpu" } else { "beta" };
+                let mut m = HashMap::new();
+                for r in 0..t.rows.len() {
+                    let b = t.f64(r, key)?;
+                    if !(b >= 0.0 && b.is_finite()) {
+                        return Err(format!("{p}: row {r}: {key} {b} must be >= 0"));
+                    }
+                    m.insert(
+                        (
+                            t.str(r, "machine")?.to_string(),
+                            t.str(r, "tier")?.to_string(),
+                        ),
+                        b,
+                    );
+                }
+                Some((p.to_string(), ColocTable { busy, m }))
+            }
+        };
+        let busy = match slot.params.get("busy") {
+            None => None,
+            Some(_) => {
+                let p = param_str("work", slot, "busy")?;
+                let t = Table::read(Path::new(p))?;
+                let mut m = HashMap::new();
+                for r in 0..t.rows.len() {
+                    let b = MachineBusy {
+                        b_gpu: t.f64(r, "b_gpu")?,
+                        heat_g: t.f64(r, "heat_g")?,
+                        heat_window_s: t.f64(r, "heat_window_s")?,
+                        heat_threshold: t.f64(r, "heat_threshold")?,
+                    };
+                    if [b.b_gpu, b.heat_g, b.heat_window_s, b.heat_threshold]
+                        .iter()
+                        .any(|v| !(*v >= 0.0 && v.is_finite()))
+                    {
+                        return Err(format!("{p}: row {r}: values must be >= 0"));
+                    }
+                    m.insert(t.str(r, "machine")?.to_string(), b);
+                }
+                Some((p.to_string(), m))
+            }
+        };
+        if coloc.as_ref().is_some_and(|(_, c)| c.busy) != busy.is_some() {
+            return Err("work: a b_cpu coloc table (D171) and the `busy` table (machine_busy.csv) go together".into());
+        }
         let offsets = [
             read_offsets(param_str("work", slot, "offset")?, "path")?,
             read_offsets(param_str("work", slot, "offset_layout")?, "layout")?,
@@ -402,6 +483,8 @@ impl WorkModel {
             site_residual,
             residuals,
             offsets,
+            coloc,
+            busy,
         })
     }
 
@@ -427,19 +510,35 @@ impl WorkModel {
 }
 
 struct AssetModel {
+    /// Per request: q0 + q1 RTT (paid even when every file hits).
+    q0: f64,
+    q1: f64,
+    /// Per fetched (missed) file: e0 + R RTT.
     e0: f64,
     r: f64,
-    w: f64,
+    /// Video ms per MB = v[0] RTT + v[1] RTT^2 (D169: superlinear in RTT).
+    v: [f64; 2],
+    /// Extra RTTs per request on a site WITHOUT an asset cache (fitted on no-cache runs).
+    nocache_rtt: f64,
     /// Per-path resource list (asset cache only).
-    files: Option<HashMap<String, Vec<(String, u64)>>>,
+    files: Option<HashMap<String, Vec<FileRow>>>,
     hit_file_ms: f64,
 }
 
 impl AssetModel {
+    fn video_ms_per_mb(&self, rtt: f64) -> f64 {
+        self.v[0] * rtt + self.v[1] * rtt * rtt
+    }
+
+    fn request_ms(&self, rtt: f64) -> f64 {
+        self.q0 + self.q1 * rtt
+    }
+
+    /// One missed own file: e0 + R RTT, + MB x video_ms_per_mb for a video (sum = the path formula).
     fn file_ms(&self, bytes: u64, rtt: f64) -> f64 {
         let mut ms = self.e0 + self.r * rtt;
         if bytes >= SMALL_THRESHOLD_BYTES {
-            ms += bytes as f64 / 1e6 * rtt / self.w;
+            ms += bytes as f64 / 1e6 * self.video_ms_per_mb(rtt);
         }
         ms
     }
@@ -582,9 +681,15 @@ impl Models {
                     None => None,
                 };
                 AssetKind::Mech(AssetModel {
+                    q0: need(&t, p, "q0_ms")?,
+                    q1: need(&t, p, "q1_rtt")?,
                     e0: need(&t, p, "e0_ms")?,
                     r: need(&t, p, "r_rtt")?,
-                    w: need(&t, p, "w_mb_per_rtt")?,
+                    v: [
+                        need(&t, p, "v1_rtt_per_mb")?,
+                        need(&t, p, "v2_rtt2_per_mb")?,
+                    ],
+                    nocache_rtt: need(&t, p, "nocache_rtt")?,
                     files,
                     hit_file_ms: match m.asset.params.get("hit_file_ms") {
                         Some(_) => param_num("asset", &m.asset, "hit_file_ms")?,
@@ -657,8 +762,15 @@ impl Models {
         };
         let files = a.files.as_ref().expect("check_asset_cache first");
         let rtt = self.rtt[site];
-        let (mut ms, mut hits, mut misses) = (0.0, 0, 0);
-        for (res, bytes) in files.get(path).map(Vec::as_slice).unwrap_or(&[]) {
+        let (mut ms, mut hits, mut misses) = (a.request_ms(rtt), 0, 0);
+        for (res, bytes, next) in files.get(path).map(Vec::as_slice).unwrap_or(&[]) {
+            if *next {
+                // next-segment file: fetched during the render -> fills the cache, no asset time
+                if !cache.use_key(res) && (*bytes as usize) <= cache.byte_cap() {
+                    cache.insert(res, *bytes as usize);
+                }
+                continue;
+            }
             if cache.use_key(res) {
                 ms += a.hit_file_ms;
                 hits += 1;
@@ -671,6 +783,62 @@ impl Models {
             }
         }
         (ms, hits, misses)
+    }
+
+    /// Co-location terms per site + the heat terms per machine (D171).
+    /// D171 (coloc.csv has b_cpu): b_cpu from coloc.csv [machine, tier], b_gpu / heat_g from machine_busy.csv [machine];
+    /// legacy (coloc.csv has beta, D169): beta per site. [[site]] beta / b_cpu / b_gpu / heat_g always win. A missing
+    /// cell is an error naming the site (never a silent default); no coloc table = setting.beta for every site.
+    pub fn site_coloc(&self, setting: &Setting) -> Result<SiteColocs, String> {
+        let (table, busy) = match &self.work {
+            WorkKind::Sampled(w) => (w.coloc.as_ref(), w.busy.as_ref()),
+            WorkKind::Fixed(_) => (None, None),
+        };
+        let v = setting
+            .site
+            .iter()
+            .map(|s| {
+                let t = tier(&s.decode, &s.render);
+                let cell = |p: &str, c: &ColocTable| {
+                    c.m.get(&(s.machine.clone(), t.clone())).copied().ok_or(format!(
+                        "{p}: no co-location value for machine '{}' tier '{t}' (site '{}'): measure it, or set it in its [[site]] (D169 / D171)",
+                        s.machine, s.name
+                    ))
+                };
+                let mut c = SiteColoc::default();
+                match (table, busy) {
+                    (Some((p, ct)), Some((bp, bm))) => {
+                        c.b_cpu = match s.b_cpu {
+                            Some(b) => b,
+                            None => cell(p, ct)?,
+                        };
+                        let mb = bm.get(&s.machine);
+                        let need = |o: Option<f64>, f: fn(&MachineBusy) -> f64| -> Result<f64, String> {
+                            match (o, mb) {
+                                (Some(v), _) => Ok(v),
+                                (None, Some(m)) => Ok(f(m)),
+                                (None, None) => Err(format!(
+                                    "{bp}: no machine '{}' (site '{}'): measure it, or set b_gpu / heat_g in its [[site]] (D171)",
+                                    s.machine, s.name
+                                )),
+                            }
+                        };
+                        c.b_gpu = need(s.b_gpu, |m| m.b_gpu)?;
+                        c.heat_g = need(s.heat_g, |m| m.heat_g)?;
+                        c.beta = s.beta.unwrap_or(0.0);
+                    }
+                    (Some((p, ct)), None) => {
+                        c.beta = match s.beta {
+                            Some(b) => b,
+                            None => cell(p, ct)?,
+                        };
+                    }
+                    _ => c.beta = s.beta.unwrap_or(setting.beta),
+                }
+                Ok(c)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok((v, busy.map(|(_, m)| m.clone())))
     }
 
     /// Every seq path must be known to the loaded tables (else the sim would invent times).
@@ -721,7 +889,10 @@ impl Models {
             AssetKind::Fixed(ms) => *ms,
             AssetKind::Mech(a) => {
                 let p = pa.expect("paths loaded with the asset slot");
-                p.n_files * (a.e0 + a.r * rtt) + p.video_mb * rtt / a.w
+                a.request_ms(rtt)
+                    + a.nocache_rtt * rtt
+                    + p.n_files * (a.e0 + a.r * rtt)
+                    + p.video_mb * a.video_ms_per_mb(rtt)
             }
         };
         let body = match &self.body {

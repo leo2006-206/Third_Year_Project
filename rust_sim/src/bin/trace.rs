@@ -4,10 +4,10 @@
 //! trace --setup S.toml --setting T.toml --run REAL.csv --seed N --out DIR [--log-level off|requests|full]
 //! Writes DIR/<lb>_<features>_<seed>.{csv, events.jsonl, resolved.toml}.
 
-use rust_sim::cli::{cap, engine_sites, parse_args, parse_log_level, parse_seed};
+use rust_sim::cli::{cap, engine_hosts, engine_sites, parse_args, parse_log_level, parse_seed};
 use rust_sim::config::{Setting, Setup, read_toml};
 use rust_sim::des::MS;
-use rust_sim::engine::{Engine, Forced};
+use rust_sim::engine::{Engine, Forced, SiteColoc};
 use rust_sim::output::{EventLog, Resolved, RunFiles, seeds_map, write_csv, write_resolved};
 use rust_sim::seed::Seeds;
 use rust_sim::trace::{last_arrival, read_trace};
@@ -54,7 +54,16 @@ fn run() -> Result<(), String> {
     for (idx, why) in &input.skipped {
         eprintln!("trace: skipped req_idx {idx} ({why})");
     }
-    let sites = engine_sites(&setting);
+    let coloc: Vec<SiteColoc> = setting
+        .site
+        .iter()
+        .map(|s| SiteColoc {
+            beta: s.beta.unwrap_or(setting.beta),
+            ..Default::default()
+        })
+        .collect();
+    let sites = engine_sites(&setting, &coloc);
+    let hosts = engine_hosts(&setting, None)?;
     let cap = cap(&setting);
 
     let files = RunFiles::new(&out_dir, &setup, seed);
@@ -73,7 +82,7 @@ fn run() -> Result<(), String> {
     let mut log = EventLog::open(&files.events, setting.log_level, header, names, idx)?;
 
     let last = last_arrival(&input.jobs);
-    let engine = Engine::new(sites, setting.beta, input.jobs);
+    let engine = Engine::new(sites, hosts, input.jobs);
     let (jobs, out) = engine.run(&mut Forced, cap, |t| log.event(t));
     log.requests(&jobs, &out);
     log.close()?;

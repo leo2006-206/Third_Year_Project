@@ -2,8 +2,9 @@
 
 use crate::config::{LogLevel, Setting};
 use crate::des::{MS, Time, from_ms};
-use crate::engine::EngineSite;
-use std::collections::BTreeMap;
+use crate::engine::{EngineHost, EngineSite, SiteColoc};
+use crate::models::MachineBusy;
+use std::collections::{BTreeMap, HashMap};
 
 /// `--key value` pairs; every key in `need` must be there, `opt` keys may be; nothing else.
 pub fn parse_args(
@@ -46,22 +47,83 @@ pub fn parse_log_level(s: Option<&String>) -> Result<Option<LogLevel>, String> {
     }
 }
 
-/// Engine sites: hosts numbered by first appearance, legs = multiples of the site RTT.
-pub fn engine_sites(setting: &Setting) -> Vec<EngineSite> {
-    let mut hosts: Vec<&str> = vec![];
-    setting
+/// Host index of every site: hosts numbered by first appearance in the site list.
+fn host_index(setting: &Setting) -> (Vec<usize>, Vec<String>) {
+    let mut hosts: Vec<String> = vec![];
+    let idx = setting
         .site
         .iter()
         .map(|s| {
-            let h = hosts.iter().position(|h| *h == s.host).unwrap_or_else(|| {
-                hosts.push(&s.host);
+            hosts.iter().position(|h| *h == s.host).unwrap_or_else(|| {
+                hosts.push(s.host.clone());
                 hosts.len() - 1
-            });
-            EngineSite {
-                host: h,
-                leg_req: from_ms(setting.legs.req * s.rtt_ms),
-                leg_head: from_ms(setting.legs.head * s.rtt_ms),
+            })
+        })
+        .collect();
+    (idx, hosts)
+}
+
+/// Engine sites: legs = multiples of the site RTT, co-location terms per site from `coloc`
+/// (sim: Models::site_coloc; trace: [[site]] beta or the setting beta), cores + GPU rendering from the site.
+pub fn engine_sites(setting: &Setting, coloc: &[SiteColoc]) -> Vec<EngineSite> {
+    let (idx, _) = host_index(setting);
+    setting
+        .site
+        .iter()
+        .zip(coloc)
+        .zip(idx)
+        .map(|((s, c), h)| EngineSite {
+            host: h,
+            coloc: c.clone(),
+            cores: s.cpus as f64,
+            gpu_render: s.render == "gpu",
+            leg_req: from_ms(setting.legs.req * s.rtt_ms),
+            leg_head: from_ms(setting.legs.head * s.rtt_ms),
+        })
+        .collect()
+}
+
+/// Engine hosts (D171), same numbering as engine_sites. With the busyness tables (`busy` = machine_busy.csv) every
+/// host needs a [[host]] entry (cores, gpus); heat window / threshold = the host's machine row (all its sites must
+/// share one machine class). Without them (legacy / trace): [[host]] values if given, else defaults (unused).
+pub fn engine_hosts(
+    setting: &Setting,
+    busy: Option<&HashMap<String, MachineBusy>>,
+) -> Result<Vec<EngineHost>, String> {
+    let (idx, names) = host_index(setting);
+    names
+        .iter()
+        .enumerate()
+        .map(|(h, name)| {
+            let mut eh = EngineHost::default();
+            let cfg = setting.host.iter().find(|x| &x.name == name);
+            if let Some(c) = cfg {
+                eh.cores = c.cores;
+                eh.gpus = c.gpus;
             }
+            if let Some(bm) = busy {
+                if cfg.is_none() {
+                    return Err(format!(
+                        "host '{name}': no [[host]] entry (cores, gpus): the D171 busyness model needs it"
+                    ));
+                }
+                let machines: Vec<&str> = setting
+                    .site
+                    .iter()
+                    .zip(&idx)
+                    .filter(|(_, i)| **i == h)
+                    .map(|(s, _)| s.machine.as_str())
+                    .collect();
+                if machines.iter().any(|m| *m != machines[0]) {
+                    return Err(format!("host '{name}': sites of different machine classes {machines:?}"));
+                }
+                let row = bm.get(machines[0]).or_else(|| bm.values().next());
+                if let Some(r) = row {
+                    eh.heat_window = (r.heat_window_s * 1000.0) as Time * MS;
+                    eh.heat_threshold = r.heat_threshold;
+                }
+            }
+            Ok(eh)
         })
         .collect()
 }

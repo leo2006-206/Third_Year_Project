@@ -1,0 +1,3 @@
+machine,cores,gpus,b_gpu,heat_g,heat_window_s,heat_threshold
+om,32,1,0.0754787,0.000799608,120,0.15
+rs,32,1,0.0402924,0.25259,120,0.15

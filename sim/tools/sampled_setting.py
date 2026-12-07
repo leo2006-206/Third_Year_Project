@@ -3,16 +3,20 @@
 (rust-sim-v1 ticket 04): same site list, beta = co-location slowdown, legs from sim/model/network.toml,
 model slots = the trained models in sim/model/ (stat_predict/sim_train).
 
-Usage: python3 sim/tools/sampled_setting.py IN.toml OUT.toml --beta 0.087 [--name NAME] [--model-dir sim/model]
+Co-location (D171): default = the model's coloc.csv (b_cpu per (machine, tier)) + machine_busy.csv (b_gpu, heat per
+machine) + one [[host]] per site host with that machine's cores / GPUs (from machine_busy.csv); an older model with a
+`beta` coloc.csv (D169) gets the legacy count model; --beta X = one scalar beta for every site instead (sensitivity
+runs); a [[site]] `beta` in IN.toml always wins.
+Usage: python3 sim/tools/sampled_setting.py IN.toml OUT.toml [--beta 0.1] [--name NAME] [--model-dir sim/model]
 """
-import argparse, os, re, tomllib
+import argparse, csv, os, re, sys, tomllib
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('inp')
     ap.add_argument('out')
-    ap.add_argument('--beta', type=float, required=True)
+    ap.add_argument('--beta', type=float, default=None, help='scalar beta for all sites (default: model coloc.csv)')
     ap.add_argument('--name')
     ap.add_argument('--model-dir', default='sim/model')
     ap.add_argument('--features', default='stat_predict/features.csv')
@@ -25,9 +29,24 @@ def main():
     text = open(a.inp).read()
     # drop any [models.*] tables: everything from the first one to the next [[site]] / [legs] / [timeouts] / EOF
     text = re.sub(r'\[models\.[^\]]+\][^\[]*', '', text)
-    name = a.name or tomllib.loads(text)['name'] + f'_sampled_b{a.beta:g}'
+    btag = 'coloc' if a.beta is None else f'b{a.beta:g}'
+    name = a.name or tomllib.loads(text)['name'] + f'_sampled_{btag}'
     text = re.sub(r'(?m)^name = .*$', f'name = "{name}"', text, count=1)
-    text = re.sub(r'(?m)^beta = .*$', f'beta = {a.beta}', text, count=1)
+    if a.beta is not None:
+        text = re.sub(r'(?m)^beta = .*$', f'beta = {a.beta}', text, count=1)
+    coloc = '' if a.beta is not None else f'coloc = "{md}/coloc.csv"\n'
+    hosts = ''
+    busy_p = os.path.join(md, 'machine_busy.csv')
+    if a.beta is None and os.path.exists(busy_p):  # D171 busyness model
+        coloc += f'busy = "{busy_p}"\n'
+        mb = {r['machine']: r for r in csv.DictReader(open(busy_p))}
+        host_machine = {}
+        for st in tomllib.loads(text)['site']:
+            host_machine.setdefault(st['host'], st['machine'])
+        for h, m in host_machine.items():
+            if m not in mb:
+                sys.exit(f'{busy_p}: no machine {m!r} for host {h!r}')
+            hosts += f'[[host]]\nname = "{h}"\ncores = {float(mb[m]["cores"]):g}\ngpus = {float(mb[m]["gpus"]):g}\n\n'
     text = re.sub(r'(?m)^req = .*$', f'req = {legs["req_rtt"]}', text, count=1)
     text = re.sub(r'(?m)^head = .*$', f'head = {legs["head_rtt"]}', text, count=1)
     text = re.sub(r'(?m)^# from (.*)$', rf'# SAMPLED (sim/tools/sampled_setting.py) from {a.inp}; sites from \1', text, count=1)
@@ -42,7 +61,7 @@ within = "{md}/residual_within.csv"
 offset = "{md}/offset.csv"
 offset_layout = "{md}/offset_layout.csv"
 offset_view = "{md}/offset_view.csv"
-
+{coloc}
 [models.asset]
 kind = "mechanistic"
 network = "{md}/network.toml"
@@ -61,7 +80,7 @@ table = "{md}/u_table.csv"
 '''
     # slots go before the first [[site]] (TOML: plain tables must not follow the array tables' keys ambiguously)
     i = text.find('[[site]]')
-    text = text[:i] + slots.lstrip('\n') + '\n' + text[i:] if i >= 0 else text + slots
+    text = text[:i] + slots.lstrip('\n') + '\n' + hosts + text[i:] if i >= 0 else text + slots + hosts
     tomllib.loads(text)  # must parse
     os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
     open(a.out, 'w').write(text)

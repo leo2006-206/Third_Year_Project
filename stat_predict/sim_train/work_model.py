@@ -29,14 +29,31 @@ N_QUANTILE_KNOTS = 1001
 EXCLUDED_FIT_TIERS = ("llvm_4c", "llvm_2c")
 
 
+# D169 / D171: co-location per (machine, tier) cell; cells with fewer rows keep the pooled value.
+MIN_COLOC_CELL_N = 1000
+# D171 (option B): slowdown = (1 + b_cpu[machine, tier] x u_cpu + b_gpu[machine] x u_gpu) x (1 + g[machine] x (heat - h0)+)
+#   u_cpu = other working containers' cores / machine cores; u_gpu = other GPU-rendering containers / machine GPUs (own
+#   render on GPU only); heat = 120 s moving average of all working cores / machine cores (data.compute_busy).
+B_CPU_BOUNDS = (0.0, 5.0)
+B_GPU_BOUNDS = (0.0, 1.0)
+HEAT_G_BOUNDS = (0.0, 2.0)  # >= 0: heat never speeds work up (e7: om's free fit < 0 -> 0)
+HEAT_THRESHOLD = 0.15  # h0: machine busyness (cores share) above which the heat term starts (e7 grid)
+MIN_GPU_SHARE_N = 300  # rows with u_gpu > 0 needed to fit a machine's b_gpu
+
+
 @dataclass
 class WorkModelResult:
     cost_model: CostModel
     factors: dict[tuple[str, str, str], float]  # (machine, stage, backend) -> factor
-    beta: float
+    beta: float  # pooled b_cpu (one value for every cell), reference
+    coloc: dict[tuple[str, str], tuple[float, int, str]]  # (machine, tier) -> (b_cpu, n rows, 'fit' | 'pooled')
     train_log_rmse: float
     ref_machine: str
     weight_mode: str
+    b_gpu: dict[str, float] = None  # machine -> GPU-share slope (D171)
+    heat_g: dict[str, float] = None  # machine -> heat strength (D171)
+    heat_threshold: float = HEAT_THRESHOLD
+    heat_window_s: float = 120.0
 
 
 def _estimate_stage_factors(
@@ -67,17 +84,27 @@ def _estimate_stage_factors(
     return out
 
 
+def busy_scale(df: pd.DataFrame, b_cpu: "float | np.ndarray", b_gpu: "float | np.ndarray" = 0.0,
+               heat_g: "float | np.ndarray" = 0.0, h0: float = HEAT_THRESHOLD) -> np.ndarray:
+    """[Honest] D171 co-location multiplier per row (b_* / heat_g scalar or one value per row)."""
+    u = df["u_cpu"].to_numpy(dtype=np.float64)
+    g = df["u_gpu"].to_numpy(dtype=np.float64)
+    h = np.maximum(df["heat"].to_numpy(dtype=np.float64) - h0, 0.0)
+    return (1.0 + b_cpu * u + b_gpu * g) * (1.0 + heat_g * h)
+
+
 def _fit_given_beta(
     df: pd.DataFrame,
     feat_matrix: np.ndarray,
     col_idx: dict[str, int],
-    beta: float,
+    scale: np.ndarray,
     ref_machine: str = "om",
     weight_mode: str = "irls",
     min_rows: int = 3,
 ) -> tuple[float, dict[tuple[str, str, str], float], CostModel, np.ndarray]:
-    """[Honest] Fit stage NNLS models and (machine, stage, backend) factors for a fixed co-location beta."""
-    scale = 1.0 + beta * df["k_eff"].to_numpy(dtype=np.float64)
+    """[Honest] Fit stage NNLS models and (machine, stage, backend) factors for a fixed co-location multiplier
+    per row (`scale`, from busy_scale)."""
+    scale = np.asarray(scale, dtype=np.float64)
     machines = df["machine"].to_numpy(dtype=object)
     paths = df["path"].to_numpy(dtype=object)
     dec_arr = df["decode"].to_numpy(dtype=object)
@@ -168,27 +195,68 @@ def fit_work_model(
     col_idx: dict[str, int],
     ref_machine: str = "om",
     weight_mode: str = "irls",
-    beta_bounds: tuple[float, float] = (0.0, 0.35),
+    min_coloc_n: int = MIN_COLOC_CELL_N,
+    coloc_passes: int = 2,
+    min_gpu_n: int = MIN_GPU_SHARE_N,
 ) -> WorkModelResult:
-    """[Honest] Jointly fit co-location beta, (machine, stage, backend) factors, and stage NNLS models."""
-    res = minimize_scalar(
-        lambda b: _fit_given_beta(df_train, feat_matrix, col_idx, b, ref_machine=ref_machine, weight_mode=weight_mode)[0],
-        bounds=beta_bounds,
-        method="bounded",
-        options={"xatol": 1e-4},
-    )
-    beta_opt = float(res.x)
-    loss, factors, cm, _ = _fit_given_beta(
-        df_train, feat_matrix, col_idx, beta_opt, ref_machine=ref_machine, weight_mode=weight_mode
-    )
+    """[Honest] Jointly fit the D171 co-location terms (pooled b_cpu, then b_cpu per (machine, tier) cell, b_gpu and heat g
+    per machine, coordinate descent), (machine, stage, backend) factors, and stage NNLS models."""
+    machines = df_train["machine"].to_numpy(dtype=object)
+    mach_list = sorted(set(machines))
+    cell = list(zip(df_train["machine"], df_train["tier"]))
+    sizes = pd.Series(cell).value_counts()
+    cells = sorted(c for c, n in sizes.items() if n >= min_coloc_n)
+    gpu_n = {m: int(((machines == m) & (df_train["u_gpu"].to_numpy() > 0)).sum()) for m in mach_list}
+
+    def loss_of(bc: dict, bg: dict, hg: dict) -> float:
+        sc = busy_scale(
+            df_train,
+            np.array([bc[c] for c in cell]),
+            np.array([bg[m] for m in machines]),
+            np.array([hg[m] for m in machines]),
+        )
+        return _fit_given_beta(df_train, feat_matrix, col_idx, sc, ref_machine=ref_machine, weight_mode=weight_mode)[0]
+
+    zero = {m: 0.0 for m in mach_list}
+    res = minimize_scalar(lambda x: loss_of({c: x for c in sizes.index}, zero, zero), bounds=B_CPU_BOUNDS,
+                          method="bounded", options={"xatol": 1e-3})
+    pooled = float(res.x)
+    bc = {c: pooled for c in sizes.index}
+    bg, hg = dict(zero), dict(zero)
+    opt = {"method": "bounded", "options": {"xatol": 2e-3}}
+    for _ in range(coloc_passes):
+        for c in cells:
+            bc[c] = float(minimize_scalar(lambda x: loss_of({**bc, c: x}, bg, hg), bounds=B_CPU_BOUNDS, **opt).x)
+        for m in mach_list:
+            if gpu_n[m] >= min_gpu_n:
+                bg[m] = float(minimize_scalar(lambda x: loss_of(bc, {**bg, m: x}, hg), bounds=B_GPU_BOUNDS, **opt).x)
+            hg[m] = float(minimize_scalar(lambda x: loss_of(bc, bg, {**hg, m: x}), bounds=HEAT_G_BOUNDS, **opt).x)
+    sc = busy_scale(df_train, np.array([bc[c] for c in cell]), np.array([bg[m] for m in machines]),
+                    np.array([hg[m] for m in machines]))
+    import data as _data  # noqa: E402  (window the rows were built with)
+    loss, factors, cm, _ = _fit_given_beta(df_train, feat_matrix, col_idx, sc, ref_machine=ref_machine, weight_mode=weight_mode)
+    coloc = {c: (bc[c], int(sizes[c]), "fit" if c in cells else "pooled") for c in sizes.index}
     return WorkModelResult(
         cost_model=cm,
         factors=factors,
-        beta=beta_opt,
+        beta=pooled,
+        coloc=coloc,
         train_log_rmse=float(np.sqrt(loss)),
         ref_machine=ref_machine,
         weight_mode=weight_mode,
+        b_gpu=bg,
+        heat_g=hg,
+        heat_window_s=_data.HEAT_WINDOW_S,
     )
+
+
+def coloc_scale(wm: WorkModelResult, df: pd.DataFrame) -> np.ndarray:
+    """[Honest] Per-row D171 co-location multiplier: the (machine, tier) cell's b_cpu (pooled for unseen cells),
+    the machine's b_gpu and heat g (0 for unseen machines)."""
+    bc = np.array([wm.coloc.get(c, (wm.beta,))[0] for c in zip(df["machine"], df["tier"])], dtype=np.float64)
+    bg = np.array([(wm.b_gpu or {}).get(m, 0.0) for m in df["machine"]], dtype=np.float64)
+    hg = np.array([(wm.heat_g or {}).get(m, 0.0) for m in df["machine"]], dtype=np.float64)
+    return busy_scale(df, bc, bg, hg, wm.heat_threshold)
 
 
 def predict_work_mean(
@@ -198,10 +266,10 @@ def predict_work_mean(
     col_idx: dict[str, int],
     apply_coloc: bool = True,
 ) -> np.ndarray:
-    """[Honest] Predict mean work (seconds), with or without (1 + beta * k_eff)."""
+    """[Honest] Predict mean work (seconds), with or without the D171 co-location multiplier."""
     pred0 = _predict_uncoloc(wm.cost_model, wm.factors, df, feat_matrix, col_idx)
     if apply_coloc:
-        return pred0 * (1.0 + wm.beta * df["k_eff"].to_numpy(dtype=np.float64))
+        return pred0 * coloc_scale(wm, df)
     return pred0
 
 
@@ -415,6 +483,29 @@ def export_work_models(
             }
         ).to_csv(out_dir / fname, index=False, float_format="%.6g")
     wr.within.to_csv(out_dir / "residual_within.csv", index=False, float_format="%.6g")
+    pd.DataFrame(
+        [{"machine": m, "tier": t, "b_cpu": b, "n": n, "source": src} for (m, t), (b, n, src) in sorted(wm.coloc.items())],
+        columns=["machine", "tier", "b_cpu", "n", "source"],
+    ).to_csv(out_dir / "coloc.csv", index=False, float_format="%.6g")
+    # D171 per machine: hardware (cores, gpus: the training testbed) + fitted GPU-share slope and heat strength
+    from data import MACHINE_CORES, MACHINE_GPUS  # noqa: E402
+
+    ms = sorted(set(MACHINE_CORES) | set(wm.b_gpu or {}) | set(wm.heat_g or {}))
+    pd.DataFrame(
+        [
+            {
+                "machine": m,
+                "cores": MACHINE_CORES.get(m, np.nan),
+                "gpus": MACHINE_GPUS.get(m, np.nan),
+                "b_gpu": (wm.b_gpu or {}).get(m, 0.0),
+                "heat_g": (wm.heat_g or {}).get(m, 0.0),
+                "heat_window_s": wm.heat_window_s,
+                "heat_threshold": wm.heat_threshold,
+            }
+            for m in ms
+        ],
+        columns=["machine", "cores", "gpus", "b_gpu", "heat_g", "heat_window_s", "heat_threshold"],
+    ).to_csv(out_dir / "machine_busy.csv", index=False, float_format="%.6g")
     (out_dir / "residual.csv").unlink(missing_ok=True)
 
     # 4. work_params.toml — co-location beta and training metadata
@@ -422,6 +513,7 @@ def export_work_models(
         [
             "# Truth work model scalar parameters (generated by stat_predict/sim_train/train.py)",
             "[coloc]",
+            "# pooled b_cpu (reference); the sim uses coloc.csv (b_cpu per (machine, tier)) + machine_busy.csv (D171)",
             f"beta = {wm.beta:.6f}",
             "",
             "[meta]",
@@ -459,13 +551,20 @@ def load_exported_work_model(model_dir: Path) -> tuple[WorkModelResult, WorkResi
             vals = [v for (mm, _, _), v in factors.items() if mm == m]
             mach_summary[m] = float(np.mean(vals)) if vals else 1.0
 
+    co = pd.read_csv(model_dir / "coloc.csv")
+    mb = pd.read_csv(model_dir / "machine_busy.csv") if (model_dir / "machine_busy.csv").exists() else None
     wm = WorkModelResult(
         cost_model=CostModel(coef=coef_dict, machine_factor=mach_summary),
         factors=factors,
         beta=float(params["coloc"]["beta"]),
+        coloc={(str(r.machine), str(r.tier)): (float(r.b_cpu), int(r.n), str(r.source)) for r in co.itertuples(index=False)},
         train_log_rmse=float(params["meta"]["train_log_rmse"]),
         ref_machine=ref_machine,
         weight_mode=str(params["meta"]["weight_mode"]),
+        b_gpu=None if mb is None else {str(r.machine): float(r.b_gpu) for r in mb.itertuples(index=False)},
+        heat_g=None if mb is None else {str(r.machine): float(r.heat_g) for r in mb.itertuples(index=False)},
+        heat_threshold=HEAT_THRESHOLD if mb is None else float(mb.heat_threshold.iloc[0]),
+        heat_window_s=120.0 if mb is None else float(mb.heat_window_s.iloc[0]),
     )
     offsets: dict[str, dict[tuple[str, str], float]] = {}
     counts: dict[str, dict[tuple[str, str], int]] = {}

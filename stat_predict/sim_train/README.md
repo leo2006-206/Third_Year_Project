@@ -40,6 +40,8 @@ Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`
 - **Included datasets**: `stat/sitefix`, `stat/sitefix_rho0.6`, `stat/calib1`, `stat/long3600`,
   `stat/load1.2`, `stat/load1.6`; WORK model only: `stat/pathfill_rs` (D167 rs-only path-fill night,
   train; workers `obm-offload-rs*` = machine rs).
+- **Prefetch runs out of the work fit (D169)**: runs whose feature label ends in `P` (`P`, `CP`, `SlfuAlfuP`, ...)
+  run background prefetch jobs that are not in the CSV, so `k_eff` misses them (+4.4 % work).
 - **Excluded**: `stat/pre-sitefix`, `stat/old_nonfifo`, `stat/timings`, plot summary CSVs
   (`feature_plot/`, `mfeature_plot/`), bad-run files (`*_e.csv`), and non-site / non-200 rows.
 - **PSC exclusion for work**: PSC runs (`*PSC*.csv`) are skipped in work training because PSC
@@ -70,12 +72,13 @@ Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`
 | `work_coef.csv` | `stage,backend,a,<11 features>` — identical schema to `stat_predict/coef.csv` (`decode\|cpu` added from `calib1/cpudec`) |
 | `factor.csv` | `machine,stage,backend,factor` — hardware speed factors (`om = 1.0`, per-`(stage, backend)` `rs/om`) |
 | `work_params.toml` | `[coloc] beta` and training metadata (`ref_machine`, `weight_mode`, `train_log_rmse`) |
+| `coloc.csv` | `machine,tier,beta,n,source` — D169 co-location beta per (machine, tier), fitted jointly with the factors / NNLS (cells < 1000 rows = pooled beta); the sim reads it per site (a `[[site]] beta` wins; a missing cell is an error) |
 | `offset.csv` | `path,tier,factor,n` — D167 per-(path, tier) work offset = exp(mean log(measured / predicted)) over train rows (shrink K = 0), thick tiers (`gpu`, `llvm`, `cpu`) only; shared by machines |
 | `offset_layout.csv` | `layout,tier,factor,n` — fallback for paths without a path offset (layout = path minus `/offload/show/<show>/<t0>/<t1>/`) |
 | `offset_view.csv` | `view,tier,factor,n` — next fallback (view = 9th `/` part); no entry at any level -> 1.0 |
 | `residual_within.csv` | `tier,mode,q,ratio,mu_log,sigma_log,n` — what is left after the offset: 1001 empirical knots per thick tier (cells with >= 2 rows, deviation x sqrt(n / (n - 1))); thin tiers (`cpudec_*`) keep the `lognormal` of the whole ratio, no offsets. The pooled `residual.csv` is gone (D167) |
-| `asset_paths.csv` | `path,n_small,small_bytes,n_video,video_bytes,resp_bytes` — per-path asset summary + median response bytes (959 paths; 100% of all stat paths) |
-| `asset_files.csv` | `path_idx,resource,bytes` — compact per-file fetch list (`path_idx` = 0-based row in `asset_paths.csv`) for Alfu asset-cache simulation |
-| `network.toml` | `[asset]` (`e0_ms`, `r_rtt`, `w_mb_per_rtt`, `sigma_log`), `[legs]` (`req_rtt`, `head_rtt`, `total_rtt`), `[body]` (`a0_ms`, `a_rtt`, `b0_ms_per_mb`, `b_rtt_per_mb`) |
+| `asset_paths.csv` | `path,n_small,n_dup,small_bytes,n_video,video_bytes,resp_bytes,n_next,next_bytes` — OWN-segment files of the path (majority vote: a logged file belongs to a path if it appears in >= half its requests; the log attributes the previous request's async adds to the next one), median duplicate asks, next-segment files counted apart |
+| `asset_files.csv` | `path_idx,resource,bytes,next` — per-file list for the Alfu cache; `next = 1` = next-segment file (fetched during the render: fills the cache, no asset time) |
+| `network.toml` | `[asset]` (D169 per file: `q0_ms`, `q1_rtt` per request; `e0_ms`, `r_rtt` per fetched file; `v1_rtt_per_mb`, `v2_rtt2_per_mb` video; `nocache_rtt` extra RTTs per request without an asset cache; one NNLS on cache-run requests with exact logged misses + no-cache per-RTT means), `[legs]`, `[body]` |
 | `u_table.csv` | `rtt_ms,q,u_ms,n` — 1001 empirical quantile knots per RTT (`0, 10, 30, 60, 100, 200` ms) of `U = max(0, net_ms - total_rtt * RTT)` |
 | `report.txt` | Full training summary and hold-out validation report |

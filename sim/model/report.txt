@@ -3,58 +3,74 @@ rust_sim v1 Truth Model Training & Hold-Out Report (Seam S4)
 
 1. Dataset & Split Summary
 ------------------------------------------------------------------------
-Total work rows loaded (non-PSC, status=200, site): 123123
-  Train rows (fitted):   122951  (excl. calib1/llvm 4c & 2c core-count cells)
+Total work rows loaded (non-PSC, status=200, site): 99358
+  Train rows (fitted):   99186  (excl. calib1/llvm 4c & 2c core-count cells)
   Hold-out rows:         0  (seeds 2042-2045 + calib1/s2049)
 split           train
 dataset              
 calib1           9204
-load1.2          8995
-load1.6         11257
-long3600        14689
+load1.2          5674
+load1.6          7182
+long3600        11792
 pathfill_rs      4068
-sitefix         63150
-sitefix_rho0.6  11760
+sitefix         51839
+sitefix_rho0.6   9599
 
 2. Work Model Parameters (Joint Co-Location + Per-(Machine, Stage, Backend) Factors)
 ------------------------------------------------------------------------
 Weight mode:             irls (relative-error NNLS, unbiased 1/yhat weights)
 Reference machine:       om (factor = 1.0)
-Joint co-location beta:  0.1155 per co-busy same-host site
-Train log-RMSE (work):   0.1234
+Pooled b_cpu:            0.8980 per unit machine-core share of co-working containers (reference)
+Co-location b_cpu per (machine, tier) (D171, coloc.csv; the sim uses these):
+  om   cpu          b_cpu 1.3238  n   2556  fit
+  om   cpudec_cpu   b_cpu 0.8980  n     23  pooled
+  om   cpudec_gpu   b_cpu 0.8980  n     77  pooled
+  om   cpudec_llvm  b_cpu 0.8980  n     61  pooled
+  om   gpu          b_cpu 1.1236  n  39359  fit
+  om   llvm         b_cpu 1.3514  n  10553  fit
+  rs   cpu          b_cpu 0.5529  n   4268  fit
+  rs   cpudec_cpu   b_cpu 0.8980  n     22  pooled
+  rs   cpudec_gpu   b_cpu 0.8980  n     59  pooled
+  rs   cpudec_llvm  b_cpu 0.8980  n     58  pooled
+  rs   gpu          b_cpu 0.5222  n  31362  fit
+  rs   llvm         b_cpu 1.1247  n  10788  fit
+Per machine (machine_busy.csv): heat window 120 s, threshold 0.15
+  om   b_gpu 0.0755  heat_g 0.0008
+  rs   b_gpu 0.0403  heat_g 0.2526
+Train log-RMSE (work):   0.1158
 
 Machine factors (rs / om):
-  rs    decode | cpu            = 0.8722
-  rs    decode | gpu            = 0.7124
-  rs    encode | cpu+cpu        = 0.7925
-  rs    encode | gpu+cpu        = 0.8098
-  rs    encode | llvmpipe+cpu   = 0.7863
-  rs    render | cpu            = 0.8428
-  rs    render | gpu            = 0.8557
-  rs    render | llvmpipe       = 0.7040
+  rs    decode | cpu            = 0.8504
+  rs    decode | gpu            = 0.7498
+  rs    encode | cpu+cpu        = 0.9202
+  rs    encode | gpu+cpu        = 0.8590
+  rs    encode | llvmpipe+cpu   = 0.7997
+  rs    render | cpu            = 0.9781
+  rs    render | gpu            = 0.9105
+  rs    render | llvmpipe       = 0.7154
 
 Stage NNLS coefficients (seconds per full 10 s segment on reference machine om):
-  decode|cpu          : a=0.0148  dec_mpix=0.3442  dec_mbps=0.3107
-  decode|gpu          : a=0.0148  n_video=0.1432  dec_mpix=0.4262  dec_mbps=0.0278
-  encode|cpu+cpu      : a=0.7421  video_frac=0.8556
-  encode|gpu+cpu      : a=1.4156  video_frac=0.4747
-  encode|llvmpipe+cpu : a=1.2748  video_frac=0.2169
-  render|cpu          : a=4.3641  n_layers=1.4897  scaled_frac=4.7277  chroma_frac=15.7671
-  render|gpu          : a=0.1179  scaled_frac=0.0740  chroma_frac=4.4945  alpha_frac=1.3055
-  render|llvmpipe     : a=0.5892  n_layers=0.1760  disp_frac=0.1578  anim_frac=0.0737  scaled_frac=0.2023  chroma_frac=4.7438  alpha_frac=1.1047  n_reframe=0.1845
+  decode|cpu          : a=0.0145  dec_mpix=0.3453  dec_mbps=0.3060
+  decode|gpu          : a=0.0140  n_video=0.1353  dec_mpix=0.4029  dec_mbps=0.0263
+  encode|cpu+cpu      : a=0.6303  video_frac=0.7388
+  encode|gpu+cpu      : a=1.3364  video_frac=0.4414
+  encode|llvmpipe+cpu : a=1.2394  video_frac=0.2064
+  render|cpu          : a=3.6084  n_layers=1.2986  scaled_frac=4.0861  chroma_frac=13.7356
+  render|gpu          : a=0.1097  scaled_frac=0.0700  chroma_frac=4.2157  alpha_frac=1.2231
+  render|llvmpipe     : a=0.5637  n_layers=0.1706  disp_frac=0.1592  anim_frac=0.0683  scaled_frac=0.1982  chroma_frac=4.5924  alpha_frac=1.0574  n_reframe=0.1793
 
 3. Work Offset (per path / layout / view, tier) + Within-Path Residual (train split, D167)
 ------------------------------------------------------------------------
-  offsets by path  :   3843 (key, tier) cells, factor p1 0.80 p50 0.99 p99 1.36
-  offsets by layout:    297 (key, tier) cells, factor p1 0.81 p50 0.99 p99 1.25
-  offsets by view  :     15 (key, tier) cells, factor p1 0.89 p50 1.01 p99 1.25
+  offsets by path  :   3841 (key, tier) cells, factor p1 0.81 p50 1.00 p99 1.36
+  offsets by layout:    297 (key, tier) cells, factor p1 0.82 p50 0.99 p99 1.24
+  offsets by view  :     15 (key, tier) cells, factor p1 0.90 p50 1.00 p99 1.25
 tier           mode            n    p10    med    p90    p99  sig_log
-cpu            empirical    7773  0.926  0.999  1.084  1.201    0.069
-cpudec_cpu     lognormal      45    nan    nan    nan    nan    0.120
-cpudec_gpu     lognormal     136    nan    nan    nan    nan    0.080
-cpudec_llvm    lognormal     119    nan    nan    nan    nan    0.069
-gpu            empirical   89024  0.926  0.993  1.087  1.218    0.068
-llvm           empirical   25812  0.929  0.995  1.081  1.194    0.062
+cpu            empirical    6756  0.948  0.999  1.055  1.128    0.045
+cpudec_cpu     lognormal      45    nan    nan    nan    nan    0.137
+cpudec_gpu     lognormal     136    nan    nan    nan    nan    0.082
+cpudec_llvm    lognormal     119    nan    nan    nan    nan    0.065
+gpu            empirical   70721  0.943  0.997  1.062  1.164    0.053
+llvm           empirical   21327  0.938  1.000  1.065  1.130    0.051
 Hold-out rows with a per-path offset: nan % (rest: layout / view / 1.0)
 
 4. Hold-Out Work Distribution per Tier (obs vs model, 50x MC draws, units: seconds)
@@ -70,12 +86,12 @@ Breakdown by hold-out subset (s2049 vs seed2042 c1 vs seed2042 c2):
 ------------------------------------------------------------------------
 Asset path catalog: 959 paths (from cache-run [ASSET] site logs)
 mct_none rows: train=19643, holdout=0
-Asset params: e0=7.261 ms/file, R=1.857 RTT/file, W=1.896 MB/RTT (1/W=0.5274), sigma_log=0.305
+Asset params (D169): per request 59.8 ms + 7.43 RTT, per fetch 5.81 ms + 1.308 RTT, no-cache extra 11.23 RTT/req, video ms/MB = 0.6228 d + 0.004849 d^2 (30 / 60 / 100 / 200: 23 / 55 / 111 / 319), sigma_log=0.261
 Legs params:  req=1.000 RTT, head=1.098 RTT, total=2.098 RTT
 Body params:  a0=2.80 ms, a_rtt=5.935 ms/RTT, b0=5.20 ms/MB, b_rtt=2.774 ms/(MB*RTT)
 
 Asset mean error by RTT (ms):
-  train  : d=  0: obs=   202 pred=   191 (-5.4%) | d= 10: obs=   660 pred=   751 (+13.7%) | d= 30: obs=  1797 pred=  1801 (+0.2%) | d= 60: obs=  3688 pred=  3634 (-1.5%) | d=100: obs=  6185 pred=  5791 (-6.4%) | d=200: obs= 13307 pred= 11392 (-14.4%)
+  train  : d=  0: obs=   202 pred=   193 (-4.4%) | d= 10: obs=   660 pred=   733 (+11.0%) | d= 30: obs=  1797 pred=  1803 (+0.4%) | d= 60: obs=  3688 pred=  3651 (-1.0%) | d=100: obs=  6185 pred=  5946 (-3.9%) | d=200: obs= 13307 pred= 12480 (-6.2%)
   holdout: 
 
 Body mean error by RTT (ms):

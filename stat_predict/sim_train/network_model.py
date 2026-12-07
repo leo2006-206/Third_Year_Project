@@ -2,7 +2,11 @@
 
 Methods follow temp/calib1/asset_fit.py, temp/calib1/gap_fit.py, temp/calib1/first_looks.py,
 and timing_model.md sec 1 rows 5-9:
-  - Asset fetch: n_files * (e0_ms + r_rtt * RTT) + video_MB * RTT / w_mb_per_rtt
+  - Asset fetch (D169, per file): q0 + q1 * RTT (per request) + n_fetch * (e0_ms + r_rtt * RTT)
+    + video_MB * (v1 * RTT + v2 * RTT^2); n_fetch = own-segment files + duplicate asks (no cache) or the missed own
+    files (Alfu; hits ~0); next-segment files are fetched during the render (not in asset_ms), they only fill the
+    Alfu cache. Fit jointly on cache-run requests (exact logged misses, RTT 30-100) + per-RTT means of no-cache rows
+    (RTT 0-200)
   - Legs:        req_rtt * RTT + head_rtt * RTT  (total ~ 2.09 * RTT)
   - Body:        (a0_ms + a_rtt * RTT) + (b0_ms_per_mb + b_rtt_per_mb * RTT) * resp_MB
   - Untimed U:   empirical quantile table by RTT of max(0, net_ms - total_rtt * RTT)
@@ -19,7 +23,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-from data import INCLUDED_DATASETS, classify_run, discover_run_csvs
+from data import INCLUDED_DATASETS, classify_run, discover_run_csvs, machine_of_worker
 
 SMALL_THRESHOLD_BYTES = 100_000
 N_U_QUANTILES = 1001
@@ -27,6 +31,9 @@ N_U_QUANTILES = 1001
 _RE_ASSET = re.compile(r"^\[(\d+):(\d+):(\d+)\.(\d+)\]\t\[ASSET\] (added|hit) (\d+) B.*\| (\S+)")
 _RE_ARR = re.compile(r"^request '(.+)' arrived")
 _RE_TOOK = re.compile(r"took (\d+)ms \(queue: (\d+)ms, asset: (\d+)ms")
+_RE_SEG = re.compile(r"_seg_(\d+)_")
+MAJORITY = 0.5  # a logged file belongs to a path if it appears in >= half of the path's requests
+NOCACHE_MEAN_WEIGHT = 2000  # each no-cache RTT mean counts like this many cache-run requests in the joint fit
 
 
 @dataclass
@@ -36,7 +43,7 @@ class NetworkModelResult:
     body_params: dict[str, float]
     u_table: pd.DataFrame
     asset_paths: pd.DataFrame
-    asset_files: dict[str, list[tuple[int, str]]]
+    asset_files: dict[str, list[tuple[int, str, int]]]  # path -> [(bytes, resource, next_seg 0 / 1)]
 
 
 def _is_psc_path(path: str) -> bool:
@@ -78,23 +85,106 @@ def parse_asset_site_log(log_path: Path) -> dict[str, list[tuple[int, str]]]:
     return found
 
 
-def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[tuple[int, str]]]]:
-    """[Dishonest I/O] Build per-path asset file list from cache-run [ASSET] site logs + resp_bytes from CSVs.
+def is_next_segment(path: str, resource: str) -> bool:
+    """[Honest] A resource of a LATER segment than the request's own (t0 = 5th '/' part): next-segment prefetch."""
+    m = _RE_SEG.search(resource)
+    try:
+        t0 = int(path.split("/")[4])
+    except (IndexError, ValueError):
+        return False
+    return m is not None and int(m.group(1)) > t0
 
-    Bounded memory: parses one site log or run CSV at a time.
+
+def parse_asset_requests(log_path: Path) -> list[dict]:
+    """[Dishonest I/O] Stream one cache-run site log -> per request: path, [(kind, bytes, resource, t_ms, after_took)]."""
+    out: list[dict] = []
+    cur: dict | None = None
+    with log_path.open("r", errors="replace") as fh:
+        for ln in fh:
+            m = _RE_ARR.match(ln)
+            if m:
+                cur = {"path": unquote(m.group(1)), "items": [], "took": False, "asset_ms": None}
+                out.append(cur)
+                continue
+            if cur is None:
+                continue
+            m = _RE_ASSET.match(ln)
+            if m:
+                t = ((int(m.group(1)) * 60 + int(m.group(2))) * 60 + int(m.group(3))) * 1000 + int(m.group(4))
+                cur["items"].append((m.group(5), int(m.group(6)), m.group(7), t, cur["took"]))
+                continue
+            m = _RE_TOOK.search(ln)
+            if m and not cur["took"]:
+                cur["took"] = True
+                cur["asset_ms"] = int(m.group(3))
+    return [r for r in out if r["items"] and not _is_psc_path(r["path"])]
+
+
+def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[tuple[int, str, int]]], pd.DataFrame]:
+    """[Dishonest I/O] Per-path asset catalog from cache-run [ASSET] site logs (D169) + resp_bytes from CSVs.
+
+    Own files = own-segment resources seen in >= MAJORITY of the path's requests (drops async adds of the previous
+    request that the log attributes to this one; max bytes); n_dup = median per request of
+    repeated own-file asks (a no-cache site fetches them again); next-segment files kept separately (Alfu cache only).
+    Also returns per cache-run request (rtt, split, n_miss, n_hit, video_MB_miss, asset_ms) for the per-file fit.
+    Bounded memory: one site log or run CSV at a time.
     """
-    path_files: dict[str, list[tuple[int, str]]] = {}
+    logs: list[tuple[Path, float, str]] = []
     for ds in INCLUDED_DATASETS:
         ds_dir = stat_root / ds
         if not ds_dir.exists():
             continue
         for log_f in sorted(ds_dir.rglob("*Al*u*_site_*.log")):
-            if "_e_" in log_f.name or log_f.name.endswith("_e.log"):
+            if "_e_" in log_f.name or log_f.name.endswith("_e.log") or "PSC" in log_f.name:
                 continue
-            parsed = parse_asset_site_log(log_f)
-            for p, items in parsed.items():
-                if p not in path_files:
-                    path_files[p] = items
+            m = re.match(r"(.+)_site_(\w+)\.log$", log_f.name)
+            meta = classify_run(log_f.with_name(m.group(1) + ".csv"), stat_root)
+            logs.append((log_f, meta.d_om if m.group(2).startswith("om") else meta.d_rs, meta.split))
+
+    # pass 1: in how many of a path's requests does each resource appear? Async adds of the PREVIOUS request
+    # (next-segment prefetch, late video) are logged after the next 'arrived' line -> random other-show files;
+    # a file belongs to the path only if it appears in >= MAJORITY of the path's requests.
+    n_req: dict[str, int] = {}
+    seen: dict[tuple[str, str], int] = {}
+    for log_f, _, _ in logs:
+        for req in parse_asset_requests(log_f):
+            p = req["path"]
+            n_req[p] = n_req.get(p, 0) + 1
+            for res in {it[2] for it in req["items"]}:
+                seen[(p, res)] = seen.get((p, res), 0) + 1
+
+    def belongs(p: str, res: str) -> bool:
+        return seen.get((p, res), 0) >= MAJORITY * n_req[p]
+
+    # pass 2: own / next lists, dup asks, per-request misses (belonging files only)
+    own: dict[str, dict[str, int]] = {}
+    nxt: dict[str, dict[str, int]] = {}
+    dups: dict[str, list[int]] = {}
+    reqs: list[tuple] = []
+    for log_f, rtt, split in logs:
+        for req in parse_asset_requests(log_f):
+            p = req["path"]
+            o, nx = own.setdefault(p, {}), nxt.setdefault(p, {})
+            asks: list[str] = []
+            n_miss = n_hit = 0
+            vmb = 0.0
+            for kind, b, res, t, after in req["items"]:
+                if not belongs(p, res):
+                    continue
+                if is_next_segment(p, res):
+                    nx[res] = max(nx.get(res, 0), b)
+                    continue
+                o[res] = max(o.get(res, 0), b)
+                if not after:
+                    asks.append(res)
+                    if kind == "added":
+                        n_miss += 1
+                        vmb += b / 1e6 if b >= SMALL_THRESHOLD_BYTES else 0.0
+                    else:
+                        n_hit += 1
+            dups.setdefault(p, []).append(len(asks) - len(set(asks)))
+            if req["asset_ms"] is not None:
+                reqs.append((rtt, split, n_miss, n_hit, vmb, float(req["asset_ms"])))
 
     # Gather median response size (size_bytes) per path across non-PSC runs (streaming per CSV)
     resp_lists: dict[str, list[int]] = {}
@@ -115,33 +205,36 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
     global_resp_med = int(round(float(np.median(list(resp_med.values()))))) if resp_med else 0
 
     rows: list[dict] = []
-    for p in sorted(path_files):
-        items = path_files[p]
-        n_small = sum(1 for b, _ in items if b < SMALL_THRESHOLD_BYTES)
-        small_bytes = sum(b for b, _ in items if b < SMALL_THRESHOLD_BYTES)
-        n_video = sum(1 for b, _ in items if b >= SMALL_THRESHOLD_BYTES)
-        video_bytes = sum(b for b, _ in items if b >= SMALL_THRESHOLD_BYTES)
-        resp_b = resp_med.get(p, kind_resp_med.get(_path_kind(p), global_resp_med))
+    path_files: dict[str, list[tuple[int, str, int]]] = {}
+    for p in sorted(p for p in own if own[p]):
+        files = own[p]
+        small = [b for b in files.values() if b < SMALL_THRESHOLD_BYTES]
+        video = [b for b in files.values() if b >= SMALL_THRESHOLD_BYTES]
         rows.append(
             {
                 "path": p,
-                "n_small": n_small,
-                "small_bytes": small_bytes,
-                "n_video": n_video,
-                "video_bytes": video_bytes,
-                "resp_bytes": resp_b,
+                "n_small": len(small),
+                "n_dup": float(np.median(dups[p])),
+                "small_bytes": sum(small),
+                "n_video": len(video),
+                "video_bytes": sum(video),
+                "resp_bytes": resp_med.get(p, kind_resp_med.get(_path_kind(p), global_resp_med)),
+                "n_next": len(nxt[p]),
+                "next_bytes": sum(nxt[p].values()),
             }
         )
+        path_files[p] = [(b, r, 0) for r, b in sorted(files.items())] + [(b, r, 1) for r, b in sorted(nxt[p].items())]
     catalog_df = pd.DataFrame(
-        rows, columns=["path", "n_small", "small_bytes", "n_video", "video_bytes", "resp_bytes"]
+        rows,
+        columns=["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes"],
     )
-    return catalog_df, path_files
+    return catalog_df, path_files, pd.DataFrame(reqs, columns=["rtt", "split", "n_miss", "n_hit", "video_MB", "asset_ms"])
 
 
 def load_mct_none_network_dataset(stat_root: Path, asset_paths_df: pd.DataFrame) -> pd.DataFrame:
     """[Dishonest I/O] Stream all mct_none_*.csv runs across INCLUDED_DATASETS into a compact DataFrame."""
     meta_map = {
-        r.path: (int(r.n_small), int(r.n_video), float(r.video_bytes) / 1e6)
+        r.path: (float(r.n_small) + float(r.n_video) + float(r.n_dup), int(r.n_video), float(r.video_bytes) / 1e6)
         for r in asset_paths_df.itertuples(index=False)
     }
     chunks: list[pd.DataFrame] = []
@@ -154,7 +247,7 @@ def load_mct_none_network_dataset(stat_root: Path, asset_paths_df: pd.DataFrame)
         df = df[(df["status"] == 200) & (df["worker"].str.contains(":70", na=False))].copy()
         if len(df) == 0:
             continue
-        machines = np.where(df["worker"].str.startswith("10.10."), "rs", "om")
+        machines = machine_of_worker(df["worker"])
         d = np.where(machines == "rs", meta.d_rs, meta.d_om)
         paths = df["path"].to_numpy(dtype=object)
         ns = np.array([meta_map[p][0] if p in meta_map else np.nan for p in paths], dtype=np.float64)
@@ -168,7 +261,7 @@ def load_mct_none_network_dataset(stat_root: Path, asset_paths_df: pd.DataFrame)
                     "split": meta.split,
                     "machine": machines,
                     "d": d,
-                    "n_small": ns,
+                    "n_small": ns,  # n_fetch: own files + duplicate asks (each a full fetch without a cache)
                     "n_video": nv,
                     "n_files": ns + nv,
                     "video_MB": vmb,
@@ -183,35 +276,42 @@ def load_mct_none_network_dataset(stat_root: Path, asset_paths_df: pd.DataFrame)
     return pd.concat(chunks, ignore_index=True)
 
 
-def fit_asset_params(df: pd.DataFrame) -> dict[str, float]:
-    """[Honest] Mechanistic asset fit: asset_ms = n_files * (e0_ms + r_rtt * d) + video_MB * d / w_mb_per_rtt.
+def _asset_cols(n_fetch, vmb, d, nocache: bool = False) -> list:
+    return [np.ones(len(d)), d, n_fetch, n_fetch * d, vmb * d, vmb * d * d, d if nocache else np.zeros(len(d))]
 
-    Uses equal-per-RTT, d-scaled weights 1 / (sqrt(n_d) * (200 + 60 * d)) so each RTT level has
-    balanced leverage without 1/y downward bias.
+
+def fit_asset_params(df: pd.DataFrame, cache_reqs: pd.DataFrame) -> dict[str, float]:
+    """[Honest] D169 per-file asset model, ONE NNLS on two sources:
+    (1) cache-run requests (exact logged misses): asset_ms = q0 + q1 d + n_miss (e0 + R d) + missed video MB (v1 d + v2 d^2);
+    (2) per-RTT MEANS of no-cache rows (n_fetch = own files + dup asks, all own video MB) + nocache_rtt x d (extra RTTs a
+        site without an asset cache pays per request; 12-07 v2 nocache_gap.py: the cache-run fit alone is -18 % on no-cache
+        rows at every d >= 30) [cause inferred: the previous request's next-segment fetch overlapping, or uncached re-asks].
+        Each mean is weighted like NOCACHE_MEAN_WEIGHT requests, relative to its own mean (anchors RTT 0 / 10 / 200).
     """
-    sub = df.dropna(subset=["n_files", "video_MB", "asset_ms"]).copy()
-    sub = sub[sub["asset_ms"] > 0]
-    counts = sub.groupby("d")["d"].transform("count").to_numpy(dtype=np.float64)
-    d = sub["d"].to_numpy(dtype=np.float64)
-    nf = sub["n_files"].to_numpy(dtype=np.float64)
-    vmb = sub["video_MB"].to_numpy(dtype=np.float64)
-    y = sub["asset_ms"].to_numpy(dtype=np.float64)
-
-    w = 1.0 / (np.sqrt(counts) * (200.0 + 60.0 * d))
-    X = np.column_stack([nf, nf * d, vmb * d])
-    coef, _ = nnls(X * w[:, None], y * w)
-    e0_ms, r_rtt, inv_w = float(coef[0]), float(coef[1]), float(coef[2])
-    w_mb_per_rtt = (1.0 / inv_w) if inv_w > 1e-12 else float("inf")
-
-    pred = X @ coef
-    mask_pos = (d >= 10.0) & (pred > 0)
-    sigma_log = float(np.std(np.log(y[mask_pos] / pred[mask_pos]), ddof=1)) if mask_pos.sum() > 1 else 0.0
+    M = np.column_stack(_asset_cols(cache_reqs["n_miss"].to_numpy(float), cache_reqs["video_MB"].to_numpy(float), cache_reqs["rtt"].to_numpy(float)))
+    y = cache_reqs["asset_ms"].to_numpy(float)
+    ref = float(np.mean(y)) if len(y) else 1.0
+    sub = df.dropna(subset=["n_small", "video_MB", "asset_ms"])
+    rows, ys = [], []
+    for d, g in sub.groupby("d"):
+        w = np.sqrt(NOCACHE_MEAN_WEIGHT) * ref / g["asset_ms"].mean()
+        rows.append(np.array(_asset_cols(np.array([g["n_small"].mean()]), np.array([g["video_MB"].mean()]), np.array([float(d)]), True)).ravel() * w)
+        ys.append(g["asset_ms"].mean() * w)
+    c, _ = nnls(np.vstack([M] + rows), np.concatenate([y, ys]))
+    d = sub["d"].to_numpy(float)
+    pred = np.column_stack(_asset_cols(sub["n_small"].to_numpy(float), sub["video_MB"].to_numpy(float), d, True)) @ c
+    m = (d >= 10.0) & (pred > 0)
+    sigma_log = float(np.std(np.log(sub["asset_ms"].to_numpy(float)[m] / pred[m]), ddof=1)) if m.sum() > 1 else 0.0
     return {
-        "e0_ms": e0_ms,
-        "r_rtt": r_rtt,
-        "w_mb_per_rtt": w_mb_per_rtt,
-        "inv_w_rtt_per_mb": inv_w,
+        "q0_ms": float(c[0]),
+        "q1_rtt": float(c[1]),
+        "e0_ms": float(c[2]),
+        "r_rtt": float(c[3]),
+        "v1_rtt_per_mb": float(c[4]),
+        "v2_rtt2_per_mb": float(c[5]),
+        "nocache_rtt": float(c[6]),
         "sigma_log": sigma_log,
+        "n_cache_reqs": int(len(cache_reqs)),
     }
 
 
@@ -270,11 +370,11 @@ def build_u_table(df: pd.DataFrame, legs_total_rtt: float, n_quantiles: int = N_
 
 def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFrame]:
     """[Dishonest I/O] Build asset catalog and fit all mechanistic network models on non-holdout mct_none rows."""
-    asset_paths_df, asset_files = build_asset_catalog(stat_root)
+    asset_paths_df, asset_files, cache_reqs = build_asset_catalog(stat_root)
     net_df = load_mct_none_network_dataset(stat_root, asset_paths_df)
     tr_net = net_df[net_df["split"] == "train"].copy()
 
-    asset_params = fit_asset_params(tr_net)
+    asset_params = fit_asset_params(tr_net, cache_reqs[cache_reqs["split"] == "train"])
     legs_params = fit_legs_rtt(tr_net)
     body_params = fit_body_params(tr_net)
     u_table = build_u_table(tr_net, legs_params["total_rtt"])
@@ -294,17 +394,17 @@ def export_network_models(out_dir: Path, net: NetworkModelResult) -> None:
     """[Dishonest I/O] Write asset_paths.csv, asset_files.csv, network.toml, and u_table.csv into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. asset_paths.csv (path, n_small, small_bytes, n_video, video_bytes, resp_bytes)
+    # 1. asset_paths.csv (path, n_small, n_dup, small_bytes, n_video, video_bytes, resp_bytes, n_next, next_bytes)
     net.asset_paths.to_csv(out_dir / "asset_paths.csv", index=False)
 
-    # 2. asset_files.csv (path_idx, resource, bytes) — compact per-file list for Alfu cache simulation
-    #    path_idx is the 0-based row index into asset_paths.csv (sorted by path).
+    # 2. asset_files.csv (path_idx, resource, bytes, next) — per-file list for the Alfu cache simulation;
+    #    next = 1: next-segment file (fills the cache during the render, no asset time). path_idx = row in asset_paths.csv.
     file_rows = [
-        {"path_idx": idx, "resource": res, "bytes": b}
+        {"path_idx": idx, "resource": res, "bytes": b, "next": nx}
         for idx, p in enumerate(net.asset_paths["path"].values)
-        for b, res in net.asset_files[p]
+        for b, res, nx in net.asset_files[p]
     ]
-    pd.DataFrame(file_rows, columns=["path_idx", "resource", "bytes"]).to_csv(
+    pd.DataFrame(file_rows, columns=["path_idx", "resource", "bytes", "next"]).to_csv(
         out_dir / "asset_files.csv", index=False
     )
 
@@ -318,10 +418,15 @@ def export_network_models(out_dir: Path, net: NetworkModelResult) -> None:
         "# Generated by stat_predict/sim_train/train.py",
         "",
         "[asset]",
-        "# asset_ms = (n_small + n_video) * (e0_ms + r_rtt * rtt_ms) + (video_bytes / 1e6) * rtt_ms / w_mb_per_rtt",
+        "# asset_ms = q0 + q1 * rtt + n_fetch * (e0_ms + r_rtt * rtt) + (video_bytes / 1e6) * (v1 * rtt + v2 * rtt^2)  (D169)",
+        "# n_fetch = own-segment files + dup asks (no cache) + nocache_rtt * rtt; Alfu: q0 + q1 rtt + per MISSED own file (e0 + r_rtt rtt [+ MB video term])",
+        f"q0_ms = {ap['q0_ms']:.6f}",
+        f"q1_rtt = {ap['q1_rtt']:.6f}",
         f"e0_ms = {ap['e0_ms']:.6f}",
         f"r_rtt = {ap['r_rtt']:.6f}",
-        f"w_mb_per_rtt = {ap['w_mb_per_rtt']:.6f}",
+        f"v1_rtt_per_mb = {ap['v1_rtt_per_mb']:.6f}",
+        f"v2_rtt2_per_mb = {ap['v2_rtt2_per_mb']:.8f}",
+        f"nocache_rtt = {ap['nocache_rtt']:.6f}",
         f"sigma_log = {ap['sigma_log']:.6f}",
         "",
         "[legs]",

@@ -1,0 +1,13 @@
+machine,tier,b_cpu,n,source
+om,cpu,1.32383,2556,fit
+om,cpudec_cpu,0.897991,23,pooled
+om,cpudec_gpu,0.897991,77,pooled
+om,cpudec_llvm,0.897991,61,pooled
+om,gpu,1.1236,39359,fit
+om,llvm,1.3514,10553,fit
+rs,cpu,0.552902,4268,fit
+rs,cpudec_cpu,0.897991,22,pooled
+rs,cpudec_gpu,0.897991,59,pooled
+rs,cpudec_llvm,0.897991,58,pooled
+rs,gpu,0.522176,31362,fit
+rs,llvm,1.12474,10788,fit

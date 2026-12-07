@@ -10,6 +10,7 @@ Dataset scope (D159 Q17):
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import sys
 from typing import Iterator
 
@@ -38,6 +39,12 @@ INCLUDED_DATASETS = (
 WORK_EXTRA_DATASETS = ("pathfill_rs",)
 
 HOLDOUT_MARKERS = ("seed2042", "seed2043", "seed2044", "seed2045", "s2049")
+
+
+def set_heat_window(seconds: float) -> None:
+    """D171: moving-average window of the machine busyness (heat) used by load_work_dataset."""
+    global HEAT_WINDOW_S
+    HEAT_WINDOW_S = float(seconds)
 
 
 def set_all_data() -> None:
@@ -74,6 +81,7 @@ class RunMeta:
     is_c2: bool
     is_psc: bool
     is_mct_none: bool
+    is_prefetch: bool  # feature label ends with P (P, CP, SlfuAlfuP, AlfuCP, ...): hidden background prefetch jobs
     d_om: float
     d_rs: float
 
@@ -129,6 +137,8 @@ def classify_run(csv_path: Path, stat_root: Path) -> RunMeta:
     is_c2 = "_c2" in csv_path.parent.name
     is_psc = "PSC" in csv_path.name
     is_mct_none = csv_path.name.startswith("mct_none_")
+    label = re.sub(r"_\d+(_e)?$", "", csv_path.stem)
+    is_prefetch = label.rsplit("_", 1)[-1].endswith("P")
     d_om, d_rs = CALIB1_DELAYS.get(tag, (30.0, 60.0)) if dataset == "calib1" else (30.0, 60.0)
     return RunMeta(
         path=csv_path,
@@ -138,6 +148,7 @@ def classify_run(csv_path: Path, stat_root: Path) -> RunMeta:
         is_c2=is_c2,
         is_psc=is_psc,
         is_mct_none=is_mct_none,
+        is_prefetch=is_prefetch,
         d_om=d_om,
         d_rs=d_rs,
     )
@@ -204,6 +215,60 @@ def compute_keff(df: pd.DataFrame, d_om: float, d_rs: float) -> tuple[np.ndarray
     return k, machines, ports
 
 
+# D171 machine busyness (option B): machine = physical host; its cores / GPUs (both laptops i9-13900HX, 32 hw threads,
+# one iGPU). Container cores come from the run's main log (cpu=N per site), defaults below.
+MACHINE_CORES: dict[str, float] = {"om": 32.0, "rs": 32.0}
+MACHINE_GPUS: dict[str, float] = {"om": 1.0, "rs": 1.0}
+HEAT_WINDOW_S = 120.0  # moving-average window of the machine busyness (e7: 30-480 s similar, 120 s picked)
+DEFAULT_PORT_CORES = {"7010": 4.0, "7020": 8.0, "7030": 2.0}
+_CORES_RE = re.compile(r"port=(\d+)_decoding=\w+_composition=\w+_encoding=\w+_cpu=(\d+)")
+
+
+def container_cores(run_csv: Path, ports: np.ndarray, is_c2: bool) -> np.ndarray:
+    """[Dishonest I/O] Cores of each request's container: the run's main log 'cpu=N' per port, else the case
+    defaults (c1 4 / 8 / 2, c2 4 / 4)."""
+    found: dict[str, float] = {}
+    log = Path(str(run_csv)[:-4] + "_main.log")
+    if log.exists():
+        with log.open(errors="ignore") as fh:
+            found = {p: float(c) for p, c in _CORES_RE.findall(fh.read(8000))}
+    dflt = dict(DEFAULT_PORT_CORES, **({"7020": 4.0} if is_c2 else {}))
+    return np.array([found.get(p, dflt[p]) for p in ports], dtype=np.float64)
+
+
+def compute_busy(
+    df: pd.DataFrame, machines: np.ndarray, ports: np.ndarray, cores: np.ndarray, gpu_render: np.ndarray,
+    d_om: float, d_rs: float, window_s: float = HEAT_WINDOW_S,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """[Honest] D171 per request (work phase [ws, we] as in compute_keff):
+    u_cpu = time-averaged sum of OTHER working containers' cores / machine cores over [ws, we];
+    u_gpu = own render on the GPU x time-averaged count of OTHER working GPU-rendering containers / machine GPUs;
+    heat  = moving average over [ws - window, ws] of ALL working cores on the machine / machine cores (before the
+            run = idle)."""
+    d = np.where(machines == "rs", d_rs, d_om)
+    arr = df["send_epoch_ms"].to_numpy(dtype=np.float64) + df["wait_ms"].to_numpy(dtype=np.float64) + d
+    qsite = np.maximum(df["queue_ms"].to_numpy(dtype=np.float64) - df["wait_ms"].to_numpy(dtype=np.float64), 0.0)
+    ws = arr + qsite + df["asset_ms"].to_numpy(dtype=np.float64)
+    we = ws + df["work_ms"].to_numpy(dtype=np.float64)
+    n = len(df)
+    u_cpu, u_gpu, heat = np.zeros(n), np.zeros(n), np.zeros(n)
+    W = window_s * 1000.0
+    for m in np.unique(machines):
+        idx = np.where(machines == m)[0]
+        a, b, cr, pt, g = ws[idx], we[idx], cores[idx], ports[idx], gpu_render[idx].astype(np.float64)
+        C, G = MACHINE_CORES.get(m, 32.0), MACHINE_GPUS.get(m, 1.0)
+        dur = np.maximum(b - a, 1.0)
+        for lo in range(0, len(idx), 2000):  # bounded memory: 2000 x n block
+            s = slice(lo, lo + 2000)
+            ov = np.clip(np.minimum(b[None, :], b[s, None]) - np.maximum(a[None, :], a[s, None]), 0.0, None)
+            other = pt[None, :] != pt[s, None]
+            u_cpu[idx[s]] = (ov * other) @ cr / dur[s] / C
+            u_gpu[idx[s]] = g[s] * ((ov * other) @ g) / dur[s] / G
+            ovw = np.clip(np.minimum(b[None, :], a[s, None]) - np.maximum(a[None, :], a[s, None] - W), 0.0, None)
+            heat[idx[s]] = ovw @ cr / W / C
+    return u_cpu, u_gpu, heat
+
+
 def load_feature_lookup(
     features_csv: Path | None = None,
     extra_asset_roots: list[Path] | None = None,
@@ -235,7 +300,7 @@ def get_feature_vector(path: str, feat_map: dict[str, np.ndarray], feat_cols: li
     return vec
 
 
-def iter_work_runs(stat_root: Path, include_psc: bool = False) -> Iterator[tuple[RunMeta, pd.DataFrame]]:
+def iter_work_runs(stat_root: Path, include_psc: bool = False, include_prefetch: bool = False) -> Iterator[tuple[RunMeta, pd.DataFrame]]:
     """[Dishonest I/O] Stream run CSVs one file at a time (bounded memory) for work modeling."""
     usecols = [
         "status",
@@ -254,6 +319,8 @@ def iter_work_runs(stat_root: Path, include_psc: bool = False) -> Iterator[tuple
         meta = classify_run(csv_path, stat_root)
         if meta.is_psc and not include_psc:
             continue
+        if meta.is_prefetch and not include_prefetch:
+            continue  # D169: prefetch jobs run on the sites but are not in the CSV -> k_eff misses them
         df = pd.read_csv(csv_path, usecols=usecols)
         df = df[(df["status"] == 200) & (df["worker"].str.contains(":70", na=False))].copy()
         if len(df) == 0:
@@ -271,6 +338,9 @@ def load_work_dataset(
     for meta, df in iter_work_runs(stat_root, include_psc=False):
         k_eff, machines, ports = compute_keff(df, meta.d_om, meta.d_rs)
         cfgs = [site_config_for_port(p, meta.is_c2, meta.tag) for p in ports]
+        cores = container_cores(meta.path, ports, meta.is_c2)
+        gpu_render = np.array([c[1] == "gpu" for c in cfgs])
+        u_cpu, u_gpu, heat = compute_busy(df, machines, ports, cores, gpu_render, meta.d_om, meta.d_rs, HEAT_WINDOW_S)
         chunks.append(
             pd.DataFrame(
                 {
@@ -285,6 +355,10 @@ def load_work_dataset(
                     "encode": [c[2] for c in cfgs],
                     "tier": [c[3] for c in cfgs],
                     "k_eff": k_eff,
+                    "cores": cores,
+                    "u_cpu": u_cpu,
+                    "u_gpu": u_gpu,
+                    "heat": heat,
                     "t_decode": df["decode_ms"].to_numpy(dtype=np.float64) / 1000.0,
                     "t_render": df["render_ms"].to_numpy(dtype=np.float64) / 1000.0,
                     "t_encode": df["encode_ms"].to_numpy(dtype=np.float64) / 1000.0,

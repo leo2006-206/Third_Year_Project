@@ -109,7 +109,10 @@ def main():
     )
     ap.add_argument("--asset-root", action="append", type=Path, default=[], help="Extra asset root (for obm/ shows)")
     ap.add_argument("--weight-mode", choices=("irls", "1/y"), default="irls", help="Stage NNLS weighting (default: irls)")
+    ap.add_argument("--heat-window-s", type=float, default=None, help="D171 heat moving-average window (default data.HEAT_WINDOW_S = 120)")
     args = ap.parse_args()
+    if args.heat_window_s is not None:
+        data.set_heat_window(args.heat_window_s)
 
     if args.all_data:
         data.set_all_data()

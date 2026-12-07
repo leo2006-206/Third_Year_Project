@@ -5,7 +5,7 @@
 //! sim --setup S.toml --setting T.toml --seq SEQ.csv --seed N --out DIR [--log-level off|requests|full]
 //! Writes DIR/<lb>_<features>_<seed>.{csv, events.jsonl, resolved.toml}.
 
-use rust_sim::cli::{cap, engine_sites, parse_args, parse_log_level, parse_seed};
+use rust_sim::cli::{cap, engine_hosts, engine_sites, parse_args, parse_log_level, parse_seed};
 use rust_sim::config::{Setting, Setup, read_toml};
 use rust_sim::des::{MS, from_ms};
 use rust_sim::engine::{Engine, Job, JobTimes};
@@ -80,7 +80,9 @@ fn run() -> Result<(), String> {
     let mut log = EventLog::open(&files.events, setting.log_level, header, names, idx)?;
 
     let mut router = PolicyRouter::new(lb, &models, &seeds, &reqs, caches);
-    let engine = Engine::new(engine_sites(&setting), setting.beta, jobs);
+    let (coloc, busy) = models.site_coloc(&setting)?;
+    let hosts = engine_hosts(&setting, busy.as_ref())?;
+    let engine = Engine::new(engine_sites(&setting, &coloc), hosts, jobs);
     let (jobs, out) = engine.run(&mut router, cap, |t| log.event(t));
     log.requests(&jobs, &out);
     log.close()?;

@@ -86,7 +86,13 @@ def build_report_text(
     lines.append("-" * 72)
     lines.append(f"Weight mode:             {wm.weight_mode} (relative-error NNLS, unbiased 1/yhat weights)")
     lines.append(f"Reference machine:       {wm.ref_machine} (factor = 1.0)")
-    lines.append(f"Joint co-location beta:  {wm.beta:.4f} per co-busy same-host site")
+    lines.append(f"Pooled b_cpu:            {wm.beta:.4f} per unit machine-core share of co-working containers (reference)")
+    lines.append("Co-location b_cpu per (machine, tier) (D171, coloc.csv; the sim uses these):")
+    for (m, t), (b, n, src) in sorted(wm.coloc.items()):
+        lines.append(f"  {m:4s} {t:12s} b_cpu {b:.4f}  n {n:6d}  {src}")
+    lines.append(f"Per machine (machine_busy.csv): heat window {wm.heat_window_s:g} s, threshold {wm.heat_threshold:g}")
+    for m in sorted(set(wm.b_gpu or {}) | set(wm.heat_g or {})):
+        lines.append(f"  {m:4s} b_gpu {(wm.b_gpu or {}).get(m, 0.0):.4f}  heat_g {(wm.heat_g or {}).get(m, 0.0):.4f}")
     lines.append(f"Train log-RMSE (work):   {wm.train_log_rmse:.4f}")
     lines.append("")
     lines.append("Machine factors (rs / om):")
@@ -200,8 +206,10 @@ def build_report_text(
     lines.append(f"Asset path catalog: {len(net.asset_paths)} paths (from cache-run [ASSET] site logs)")
     lines.append(f"mct_none rows: train={len(tr_net)}, holdout={len(ho_net)}")
     lines.append(
-        f"Asset params: e0={ap['e0_ms']:.3f} ms/file, R={ap['r_rtt']:.3f} RTT/file, "
-        f"W={ap['w_mb_per_rtt']:.3f} MB/RTT (1/W={ap['inv_w_rtt_per_mb']:.4f}), sigma_log={ap['sigma_log']:.3f}"
+        f"Asset params (D169): per request {ap['q0_ms']:.1f} ms + {ap['q1_rtt']:.2f} RTT, per fetch {ap['e0_ms']:.2f} ms + {ap['r_rtt']:.3f} RTT, "
+        f"no-cache extra {ap['nocache_rtt']:.2f} RTT/req, video ms/MB = {ap['v1_rtt_per_mb']:.4f} d + {ap['v2_rtt2_per_mb']:.6f} d^2 "
+        f"(30 / 60 / 100 / 200: " + " / ".join(f"{ap['v1_rtt_per_mb'] * x + ap['v2_rtt2_per_mb'] * x * x:.0f}" for x in (30, 60, 100, 200))
+        + f"), sigma_log={ap['sigma_log']:.3f}"
     )
     lines.append(
         f"Legs params:  req={lp['req_rtt']:.3f} RTT, head={lp['head_rtt']:.3f} RTT, total={lp['total_rtt']:.3f} RTT"
@@ -216,8 +224,10 @@ def build_report_text(
     lines.append("Asset mean error by RTT (ms):")
     for sname, sdf in (("train", tr_net), ("holdout", ho_net)):
         p = (
-            sdf["n_files"].values * (ap["e0_ms"] + ap["r_rtt"] * sdf["d"].values)
-            + sdf["video_MB"].values * sdf["d"].values / ap["w_mb_per_rtt"]
+            ap["q0_ms"] + ap["q1_rtt"] * sdf["d"].values
+            + sdf["n_small"].values * (ap["e0_ms"] + ap["r_rtt"] * sdf["d"].values)
+            + sdf["video_MB"].values * (ap["v1_rtt_per_mb"] * sdf["d"].values + ap["v2_rtt2_per_mb"] * sdf["d"].values ** 2)
+            + ap["nocache_rtt"] * sdf["d"].values
         )
         parts = []
         for dv, g in sdf.assign(p=p).groupby("d"):
