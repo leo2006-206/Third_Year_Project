@@ -49,12 +49,12 @@ pub struct Drawn {
 const STAGES: [&str; 3] = ["decode", "render", "encode"];
 
 /// Uniform in [0, 1) from 53 random bits.
-fn uniform(rng: &mut impl Rng) -> f64 {
+pub fn uniform(rng: &mut impl Rng) -> f64 {
     (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Standard normal (Box-Muller).
-fn normal(rng: &mut impl Rng) -> f64 {
+pub fn normal(rng: &mut impl Rng) -> f64 {
     let u1 = 1.0 - uniform(rng); // (0, 1]
     let u2 = uniform(rng);
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()

@@ -203,7 +203,11 @@ def build_report_text(
     ap, lp, bp = net.asset_params, net.legs_params, net.body_params
     tr_net = net_df[net_df["split"] == "train"]
     ho_net = net_df[net_df["split"] == "holdout"]
-    lines.append(f"Asset path catalog: {len(net.asset_paths)} paths (from cache-run [ASSET] site logs)")
+    n_der = int((net.asset_paths.get("source") == "derived").sum()) if "source" in net.asset_paths else 0
+    lines.append(
+        f"Asset path catalog: {len(net.asset_paths)} paths ({len(net.asset_paths) - n_der} from cache-run [ASSET] site logs, "
+        f"{n_der} derived from the show spec, ticket 05)"
+    )
     lines.append(f"mct_none rows: train={len(tr_net)}, holdout={len(ho_net)}")
     lines.append(
         f"Asset params (D169): per request {ap['q0_ms']:.1f} ms + {ap['q1_rtt']:.2f} RTT, per fetch {ap['e0_ms']:.2f} ms + {ap['r_rtt']:.3f} RTT, "

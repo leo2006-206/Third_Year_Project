@@ -84,7 +84,7 @@ Breakdown by hold-out subset (s2049 vs seed2042 c1 vs seed2042 c2):
 
 5. Mechanistic Network Models (fit on non-holdout mct_none rows)
 ------------------------------------------------------------------------
-Asset path catalog: 959 paths (from cache-run [ASSET] site logs)
+Asset path catalog: 1281 paths (959 from cache-run [ASSET] site logs, 322 derived from the show spec, ticket 05)
 mct_none rows: train=19643, holdout=0
 Asset params (D169): per request 59.8 ms + 7.43 RTT, per fetch 5.81 ms + 1.308 RTT, no-cache extra 11.23 RTT/req, video ms/MB = 0.6228 d + 0.004849 d^2 (30 / 60 / 100 / 200: 23 / 55 / 111 / 319), sigma_log=0.261
 Legs params:  req=1.000 RTT, head=1.098 RTT, total=2.098 RTT

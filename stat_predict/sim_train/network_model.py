@@ -23,7 +23,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-from data import INCLUDED_DATASETS, classify_run, discover_run_csvs, machine_of_worker
+from data import INCLUDED_DATASETS, REPO_ROOT, classify_run, discover_run_csvs, machine_of_worker
+from show_assets import ShowAssets, catalogue_paths
 
 SMALL_THRESHOLD_BYTES = 100_000
 N_U_QUANTILES = 1001
@@ -368,6 +369,70 @@ def build_u_table(df: pd.DataFrame, legs_total_rtt: float, n_quantiles: int = N_
     return pd.DataFrame(rows, columns=["rtt_ms", "q", "u_ms", "n"])
 
 
+def _layout_key(path: str) -> str:
+    """[Honest] show / w / h / variant / style of a path (resp_bytes fallback for a kind never measured)."""
+    p = path.split("/")
+    return "/".join(p[3:4] + p[6:10])
+
+
+def add_derived_paths(
+    asset_paths_df: pd.DataFrame,
+    asset_files: dict[str, list[tuple[int, str, int]]],
+    catalogue: list[str],
+    shows: ShowAssets,
+) -> tuple[pd.DataFrame, dict[str, list[tuple[int, str, int]]]]:
+    """[Honest given the resolver] Catalogue paths no site log has: file lists from the show spec (show_assets.py rules),
+    bytes from disk; n_dup = the kind's median (else all paths'), resp_bytes = kind -> layout -> show -> all median of the
+    observed paths. Rows get source = 'derived' (observed rows 'observed'). Called AFTER the fit: derived rows never fit."""
+    obs = asset_paths_df.assign(source="observed")
+    have = set(obs["path"])
+    kind = obs.groupby(obs["path"].map(_path_kind))
+    dup_kind, resp_kind = kind["n_dup"].median().to_dict(), kind["resp_bytes"].median().to_dict()
+    resp_layout = obs.groupby(obs["path"].map(_layout_key))["resp_bytes"].median().to_dict()
+    resp_show = obs.groupby(obs["path"].str.split("/").str[3])["resp_bytes"].median().to_dict()
+    dup_all, resp_all = float(obs["n_dup"].median()), float(obs["resp_bytes"].median())
+    rows, files = [], dict(asset_files)
+    for p in catalogue:
+        if p in have:
+            continue
+        own, nxt = shows.resolve(p)
+        own_b = {r: shows.size(r) for r in sorted(own)}
+        nxt_b = {r: shows.size(r) for r in sorted(nxt)}
+        missing = [r for r, b in {**own_b, **nxt_b}.items() if b is None]
+        if missing:
+            raise FileNotFoundError(f"{p}: resolved files missing on disk, e.g. {missing[:3]}")
+        small = [b for b in own_b.values() if b < SMALL_THRESHOLD_BYTES]
+        video = [b for b in own_b.values() if b >= SMALL_THRESHOLD_BYTES]
+        k = _path_kind(p)
+        resp = resp_kind.get(k, resp_layout.get(_layout_key(p), resp_show.get(p.split("/")[3], resp_all)))
+        rows.append(
+            {
+                "path": p,
+                "n_small": len(small),
+                "n_dup": dup_kind.get(k, dup_all),
+                "small_bytes": sum(small),
+                "n_video": len(video),
+                "video_bytes": sum(video),
+                "resp_bytes": int(round(resp)),
+                "n_next": len(nxt_b),
+                "next_bytes": sum(nxt_b.values()),
+                "source": "derived",
+            }
+        )
+        files[p] = [(b, r, 0) for r, b in own_b.items()] + [(b, r, 1) for r, b in nxt_b.items()]
+    out = pd.concat([obs, pd.DataFrame(rows, columns=obs.columns)], ignore_index=True) if rows else obs
+    return out, files
+
+
+def default_show_assets() -> tuple[list[str], ShowAssets]:
+    """[Dishonest I/O] The seq generator's catalogue (servers_benchmark/request_kind.txt + video_duration.csv) and a
+    resolver over obm/ + syn_video/ (where 'assets/...' and 'shows/...' live; stat_predict/features.py ASSET_ROOTS)."""
+    sb = REPO_ROOT / "servers_benchmark"
+    kinds = [ln.strip() for ln in (sb / "request_kind.txt").read_text().splitlines() if ln.strip()]
+    secs = pd.read_csv(sb / "video_duration.csv").set_index("video")["duration"].astype(float).to_dict()
+    return catalogue_paths(kinds, secs), ShowAssets([REPO_ROOT / "obm", REPO_ROOT / "syn_video"], secs)
+
+
 def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFrame]:
     """[Dishonest I/O] Build asset catalog and fit all mechanistic network models on non-holdout mct_none rows."""
     asset_paths_df, asset_files, cache_reqs = build_asset_catalog(stat_root)
@@ -378,6 +443,9 @@ def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFram
     legs_params = fit_legs_rtt(tr_net)
     body_params = fit_body_params(tr_net)
     u_table = build_u_table(tr_net, legs_params["total_rtt"])
+    # ticket 05: catalogue paths never logged get show-spec lists (after the fit: they never enter it)
+    catalogue, shows = default_show_assets()
+    asset_paths_df, asset_files = add_derived_paths(asset_paths_df, asset_files, catalogue, shows)
 
     result = NetworkModelResult(
         asset_params=asset_params,
@@ -394,7 +462,8 @@ def export_network_models(out_dir: Path, net: NetworkModelResult) -> None:
     """[Dishonest I/O] Write asset_paths.csv, asset_files.csv, network.toml, and u_table.csv into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. asset_paths.csv (path, n_small, n_dup, small_bytes, n_video, video_bytes, resp_bytes, n_next, next_bytes)
+    # 1. asset_paths.csv (path, n_small, n_dup, small_bytes, n_video, video_bytes, resp_bytes, n_next, next_bytes,
+    #    source = observed (site logs) / derived (show spec, ticket 05))
     net.asset_paths.to_csv(out_dir / "asset_paths.csv", index=False)
 
     # 2. asset_files.csv (path_idx, resource, bytes, next) — per-file list for the Alfu cache simulation;

@@ -1,0 +1,26 @@
+# Client classes for the `clients` overlay (ticket 06, D161 Q5; PROVISIONAL until the supervisor answers D153 Q8).
+# PLACEHOLDER NUMBERS: picked only to exercise the overlay, NOT researched. Before any result uses a client mix,
+# replace them with cited values (rule P2 / D147: source + exact data point in docs/next_cites.md).
+# client_ms = server latency_ms + max(0, rtt_ms + jitter_ms x N(0,1)) + size_bytes x 8 / (bw_mbps x 1000)
+name = "placeholder_mix"
+
+[[class]]
+name = "fibre"
+share = 0.4
+rtt_ms = 15.0
+jitter_ms = 2.0
+bw_mbps = 200.0
+
+[[class]]
+name = "broadband"
+share = 0.4
+rtt_ms = 30.0
+jitter_ms = 5.0
+bw_mbps = 50.0
+
+[[class]]
+name = "mobile"
+share = 0.2
+rtt_ms = 60.0
+jitter_ms = 15.0
+bw_mbps = 20.0

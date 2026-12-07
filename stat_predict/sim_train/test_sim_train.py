@@ -6,6 +6,7 @@ Run:
 """
 
 import csv
+import json
 import sys
 import tempfile
 import tomllib
@@ -32,6 +33,7 @@ from data import (  # noqa: E402
     site_config_for_port,
 )
 from network_model import (  # noqa: E402
+    add_derived_paths,
     build_u_table,
     export_network_models,
     fit_asset_params,
@@ -41,6 +43,7 @@ from network_model import (  # noqa: E402
     parse_asset_requests,
     parse_asset_site_log,
 )
+from show_assets import ShowAssets, catalogue_paths  # noqa: E402
 from work_model import (  # noqa: E402
     MIN_EMPIRICAL_N,
     build_residual_table,
@@ -485,6 +488,69 @@ class TestNetworkModelRecovery(unittest.TestCase):
             self.assertTrue(np.all(np.diff(vals) >= -1e-9))
 
 
+class TestShowAssets(unittest.TestCase):
+    """Ticket 05: asset lists of never-logged paths resolved from the show spec (show_assets.py rules)."""
+
+    def _tree(self, d: Path) -> ShowAssets:
+        def w(rel, data):
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+
+        seg = lambda base, ext: {"entities": [{"seg_base": base, "seg_ext": ext}]}
+        w("shows/s.json", {"variants": [
+            {"name": "v", "style": "land", "icon": "assets/s/ic_v.png", "layers": [
+                {"name": "main", "type": "source", "options": [{"type": "video", "name": "m", "spec": "assets/s/m.json", "default": True}]},
+                {"name": "pip", "type": "source", "optionSelect": {"icon": "assets/s/sel.png"}, "options": [
+                    {"type": "none", "name": "Off"}, {"type": "video", "name": "P", "spec": "assets/s/p.json", "default": True}]},
+                {"name": "map", "type": "source", "options": [
+                    {"type": "anim_img", "name": "a", "spec": "assets/s/a.json", "default": True},
+                    {"type": "anim_img", "name": "b", "spec": "assets/s/b.json"}]}],
+             "timelines": [{"spec": "assets/s/tl.json", "icon": "assets/s/tl.png"}]},
+            {"name": "w", "style": "land", "icon": "assets/s/ic_w.png", "layers": []}]})
+        for n, ext in [("m", "h264"), ("p", "h264"), ("a", "af"), ("b", "af")]:
+            w(f"assets/s/{n}.json", seg(f"assets/s/{n}_seg", ext))
+            for a in (0, 10):
+                body = f"assets/s/img_{n}{a}.png".encode() if ext == "af" else b"x" * 200_000
+                w(f"assets/s/{n}_seg_{a}_{a + 10}.{ext}", body)
+        for f in ["ic_v.png", "ic_w.png", "sel.png", "tl.json", "tl.png"] + [f"img_{n}{a}.png" for n in "ab" for a in (0, 10)]:
+            w(f"assets/s/{f}", b"i")
+        return ShowAssets([d], {"s.json": 20})
+
+    def test_resolve_rules(self):
+        with tempfile.TemporaryDirectory() as t:
+            sa = self._tree(Path(t))
+            own, nxt = sa.resolve("/offload/show/s.json/0/10/1/1/v/land/3/main|m/pip|Off/map|b")
+            self.assertEqual(own, {
+                "/shows/s.json", "/assets/s/ic_v.png", "/assets/s/ic_w.png", "/assets/s/sel.png",  # R0
+                "/assets/s/m.json", "/assets/s/p.json", "/assets/s/a.json", "/assets/s/b.json",  # R1: every spec
+                "/assets/s/m_seg_0_10.h264", "/assets/s/b_seg_0_10.af",  # chosen segments (pip Off: none)
+                "/assets/s/a_seg_0_10.af",  # R3: map = real alternatives -> default 'a' too
+                "/assets/s/img_b0.png", "/assets/s/img_a0.png",  # R2
+                "/assets/s/img_b10.png",  # R4: next segment's .af images
+                "/assets/s/tl.json", "/assets/s/tl.png"})  # R5
+            self.assertEqual(nxt, {"/assets/s/m_seg_10_20.h264", "/assets/s/b_seg_10_20.af"})
+            own2, nxt2 = sa.resolve("/offload/show/s.json/10/20/1/1/v/land/3/main|m/pip|P/map|a")
+            self.assertEqual(nxt2, set())  # last segment of a 20 s show: nothing prefetched
+            self.assertIn("/assets/s/p_seg_10_20.h264", own2)
+
+    def test_add_derived_paths_fallbacks(self):
+        with tempfile.TemporaryDirectory() as t:
+            sa = self._tree(Path(t))
+            seen = "/offload/show/s.json/0/10/1/1/v/land/3/main|m/pip|P/map|a"
+            obs = pd.DataFrame([{"path": seen, "n_small": 1, "n_dup": 3.0, "small_bytes": 1, "n_video": 1,
+                                 "video_bytes": 1, "resp_bytes": 5000, "n_next": 0, "next_bytes": 0}])
+            new_same_kind = "/offload/show/s.json/10/20/1/1/v/land/3/main|m/pip|P/map|a"
+            new_kind = "/offload/show/s.json/0/10/1/1/v/land/3/main|m/pip|Off/map|b"
+            df, files = add_derived_paths(obs, {seen: [(1, "/x", 0)]}, [seen, new_same_kind, new_kind], sa)
+            self.assertEqual(list(df["source"]), ["observed", "derived", "derived"])
+            self.assertEqual(df.loc[0, "n_small"], 1)  # observed row untouched
+            d = df.set_index("path")
+            self.assertEqual(d.loc[new_same_kind, "n_dup"], 3.0)  # kind median
+            self.assertEqual(d.loc[new_kind, "resp_bytes"], 5000)  # layout fallback
+            self.assertEqual(d.loc[new_kind, "n_video"], 1)  # m_seg 200 kB; .af / png small
+            self.assertEqual(len([f for f in files[new_kind] if f[2] == 0]), d.loc[new_kind, "n_small"] + 1)
+
+
 class TestExportedModelArtifacts(unittest.TestCase):
     """Seam S4 contract tests on sim/model/ outputs once generated."""
 
@@ -579,9 +645,14 @@ class TestExportedModelArtifacts(unittest.TestCase):
         df = pd.read_csv(self.MODEL_DIR / "asset_paths.csv")
         self.assertEqual(
             list(df.columns),
-            ["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes"],
+            ["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes", "source"],
         )
         self.assertGreaterEqual(len(df), 888)
+        self.assertEqual(set(df["source"]), {"observed", "derived"})
+        # ticket 05: every catalogue path the seq generator can draw has a list (observed or show-spec derived)
+        kinds = [k.strip() for k in (WT_ROOT / "servers_benchmark/request_kind.txt").read_text().splitlines() if k.strip()]
+        secs = pd.read_csv(WT_ROOT / "servers_benchmark/video_duration.csv").set_index("video")["duration"].to_dict()
+        self.assertEqual(set(catalogue_paths(kinds, secs)) - set(df["path"]), set())
         self.assertTrue(df["path"].is_unique)
         for col in ["n_small", "small_bytes", "n_video", "video_bytes", "resp_bytes"]:
             self.assertTrue((df[col] >= 0).all(), f"negative in {col}")

@@ -1,0 +1,3 @@
+alpha,seed,viewer_rate_rps,duration_s,pre_roll_s,viewers_generated,mean_segments_per_viewer,n_requests,lambda_req_rps,viewers_in_window
+0.5,2037,0.09,600,600,191,8.576,336,0.5600,45
+1.2,2037,0.09,600,600,191,7.869,396,0.6600,48

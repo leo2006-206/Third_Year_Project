@@ -47,6 +47,13 @@ Usage:
   servers_benchmark/generate_request_seq.py --duration 3600 --out-dir servers_benchmark/sequences/long3600   # 1 h window (D125)
 A seed, rho or duration other than the default (2037, 0.8, 600 s) needs --out-dir, so the current set in sequences/ is never overwritten.
 
+SIM MODE (rust_sim ticket 05; D158 Q1-Q4, D161 Q24): absolute viewer rate, no capacity fit, no representative-window redraw
+(rho is a sim OUTPUT), same viewer model / alpha / 6-show catalogue / Poisson viewers; no stat/ data is read.
+  servers_benchmark/generate_request_seq.py --mode sim --viewer-rate 0.09 --tag vr0.09_s2037 [--seed --duration --alpha 1.2]
+  -> sim/seq/<tag>/seq_a<alpha>.csv (req_idx, t_ms, path, viewer_id), seq_a<alpha>_viewers.csv, meta.csv
+  Viewer v uses the same content / decision / arrival streams as experiment mode's attempt 0, so a higher rate packs the SAME
+  viewers closer in time (common random numbers across rates). Testbed reference: c1 rho 0.8 ~ 0.09 viewers/s (sequences/meta.csv).
+
 Outputs (servers_benchmark/sequences/, or --out-dir):
   seq_a<alpha>_viewers.csv    every viewer's path (user_id, step, kind, segment), no times
   seq_a<alpha>_<cluster>.csv  replay file for a cluster: req_idx, t_ms, path (within the window)
@@ -102,6 +109,20 @@ class Cluster:
     note: str = ""
     rho: float | None = None  # overrides the global rho for this cluster
     caps: dict = field(default_factory=dict)
+
+
+# Content model shared by experiment and sim mode (values from main()'s original config block)
+ALPHAS = [0.5, 1.2]  # Zipf exponents (uniform-ish vs concentrated), per proposal
+ZIPF_CUTOFF = 50.0  # exponential cutoff rank
+SHOW_RANK = [  # video popularity, most popular first (None = seeded random order)
+    "f1_full.json",
+    "forecast.json",
+    "f1.json",
+    "forest720_leaves.json",
+    "spiders.json",
+    "forest720.json",
+]
+PRE_ROLL_S = 600  # viewers start this long before t=0, so the window opens at steady load
 
 
 # ==============================================================================
@@ -470,23 +491,16 @@ def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8, durati
     # =========================================================================
 
     # 1. Content and viewers
-    alphas = [0.5, 1.2]  # Zipf exponents (uniform-ish vs concentrated), per proposal
-    zipf_cutoff = 50.0  # exponential cutoff rank
-    show_rank = [  # video popularity, most popular first (None = seeded random order)
-        "f1_full.json",
-        "forecast.json",
-        "f1.json",
-        "forest720_leaves.json",
-        "spiders.json",
-        "forest720.json",
-    ]
+    alphas = ALPHAS
+    zipf_cutoff = ZIPF_CUTOFF
+    show_rank = SHOW_RANK
     viewer = ViewerParams()
     n_viewers = 3000  # generated viewers (only those overlapping the window are replayed)
     # seed: default 2037, picked from 2000-2047: all 4 sequences share one two-wave shape (min corr 0.78)
 
     # 2. Replay window and target load
     # duration_s (argument, default 600 = every set so far): replay window length; 3600 = long runs (D125)
-    pre_roll_s = 600  # viewers start this long before t=0, so the window opens at steady load
+    pre_roll_s = PRE_ROLL_S
     # rho (argument, default 0.8 = every set so far): offered load as a fraction of cluster capacity
     # (window's own mix); a Cluster's own rho overrides it
     # Representative window: with only ~35 viewers in the window its show mix can be far from the
@@ -659,6 +673,77 @@ def main(out_dir: Path | None = None, seed: int = 2037, rho: float = 0.8, durati
     print(f"\n[Done] sequences written to {out_dir}")
 
 
+def sim_viewer_count(viewer_rate: float, pre_roll_s: float, duration_s: float) -> int:
+    """[Honest] Viewers to generate so arrivals cover [-pre_roll, duration): mean need + 6 sd (Poisson) + 20."""
+    need = viewer_rate * (pre_roll_s + duration_s)
+    return int(np.ceil(need + 6 * np.sqrt(need) + 20))
+
+
+def main_sim(out_dir: Path, seed: int, viewer_rate: float, duration_s: float, alphas: list[float]):
+    """[Dishonest I/O] SIM MODE: absolute viewer rate, no capacity fit / window redraw; writes seq_a<alpha>.csv
+    (req_idx, t_ms, path, viewer_id), seq_a<alpha>_viewers.csv and meta.csv to out_dir. Viewer v = attempt 0's
+    streams of experiment mode (prefix-stable: more viewers never change earlier ones)."""
+    viewer = ViewerParams()
+    script_dir = Path(__file__).resolve().parent
+    kinds = load_kinds(script_dir / "request_kind.txt")
+    durations = pd.read_csv(script_dir / "video_duration.csv").set_index("video")["duration"]
+    catalog = json.loads((script_dir / "show_options.json").read_text(encoding="utf-8"))
+    kind_shows = [re.search(r"/show/([^/]+)/", k).group(1) for k in kinds]
+    show_segments = {s: int(durations[s]) // SEG_LEN_S for s in set(kind_shows)}
+    n_viewers = sim_viewer_count(viewer_rate, PRE_ROLL_S, duration_s)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    arrival_ss, rank_ss, content_ss, decision_ss = np.random.SeedSequence(seed).spawn(4)
+    unit_gaps = np.random.default_rng(arrival_ss).exponential(1.0, n_viewers)
+    last_start = -PRE_ROLL_S + unit_gaps.sum() / viewer_rate
+    if last_start < duration_s:
+        raise SystemExit(f"[Error] viewers run out at {last_start:.0f} s < duration {duration_s} s (should not happen)")
+    meta = []
+    for alpha in alphas:
+        probs, used_rank = two_level_popularity(
+            kinds, kind_shows, catalog, alpha, ZIPF_CUTOFF, np.random.default_rng(rank_ss), SHOW_RANK
+        )
+        combos = show_tables(kind_shows, probs)
+        shows = list(combos)
+        show_p = np.array([probs[combos[s][0]].sum() for s in shows])
+        content_rng = np.random.default_rng(content_ss.spawn(1)[0])
+        decision_rng = np.random.default_rng(decision_ss.spawn(1)[0])
+        paths = [
+            viewer_path(shows, show_p, combos, show_segments, viewer, content_rng, decision_rng)
+            for _ in range(n_viewers)
+        ]
+        requests = place_viewers(paths, unit_gaps, viewer_rate, PRE_ROLL_S, duration_s, viewer)
+        if not requests:
+            raise SystemExit(f"[Error] alpha {alpha}: no request in the window (viewer rate too low?)")
+        print(f"\nshow popularity ranking: {', '.join(used_rank)}")
+        print_summary(alpha, paths, kinds, kind_shows, viewer)
+        write_rows(
+            out_dir / f"seq_a{alpha}_viewers.csv",
+            ["user_id", "step", "offset_s", "kind_idx", "show", "seg_start", "seg_end"],
+            [[uid, step, offset, k, kind_shows[k], s * SEG_LEN_S, (s + 1) * SEG_LEN_S]
+             for uid, p in enumerate(paths)
+             for step, ((k, s), offset) in enumerate(zip(p, path_offsets(p, viewer)))],
+        )
+        write_rows(
+            out_dir / f"seq_a{alpha}.csv",
+            ["req_idx", "t_ms", "path", "viewer_id"],
+            [[i, round(r.t_s * 1000), segment_path(kinds[r.kind], r.seg), r.uid] for i, r in enumerate(requests)],
+        )
+        n_users = len({r.uid for r in requests})
+        mean_len = float(np.mean([len(p) for p in paths]))
+        print(f"  sim: viewer rate {viewer_rate}/s -> {len(requests)} requests ({len(requests) / duration_s:.4f}/s) "
+              f"from {n_users} viewers in the {duration_s} s window")
+        meta.append([alpha, seed, viewer_rate, duration_s, PRE_ROLL_S, n_viewers, f"{mean_len:.3f}",
+                     len(requests), f"{len(requests) / duration_s:.4f}", n_users])
+    write_rows(
+        out_dir / "meta.csv",
+        ["alpha", "seed", "viewer_rate_rps", "duration_s", "pre_roll_s", "viewers_generated",
+         "mean_segments_per_viewer", "n_requests", "lambda_req_rps", "viewers_in_window"],
+        meta,
+    )
+    print(f"\n[Done] sim-mode sequences written to {out_dir}")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -667,7 +752,27 @@ if __name__ == "__main__":
     ap.add_argument("--out-dir", type=Path, help="output folder (default servers_benchmark/sequences/)")
     ap.add_argument("--rho", type=float, default=0.8, help="offered load / cluster capacity (default 0.8, the current sets)")
     ap.add_argument("--duration", type=float, default=600, help="replay window in s (default 600, the current sets)")
+    ap.add_argument("--mode", choices=["experiment", "sim"], default="experiment",
+                    help="experiment (default: capacity-fitted rho, cluster files) or sim (absolute viewer rate, viewer_id)")
+    ap.add_argument("--viewer-rate", type=float, help="sim mode: viewer arrival rate per s (testbed c1 rho 0.8 ~ 0.09)")
+    ap.add_argument("--alpha", type=float, nargs="+", help="sim mode: Zipf alpha(s) (default 0.5 1.2)")
+    ap.add_argument("--tag", help="sim mode: output sim/seq/<tag>/ (or give --out-dir)")
     args = ap.parse_args()
+    if args.mode == "sim":
+        if args.viewer_rate is None or args.viewer_rate <= 0:
+            ap.error("--mode sim needs --viewer-rate > 0")
+        if args.rho != 0.8:
+            ap.error("--rho is experiment mode only (sim mode: --viewer-rate; rho is a sim output)")
+        if (args.tag is None) == (args.out_dir is None):
+            ap.error("--mode sim needs exactly one of --tag (-> sim/seq/<tag>/) or --out-dir")
+        if args.duration <= 0:
+            ap.error("--duration must be > 0")
+        out = args.out_dir or Path(__file__).resolve().parent.parent / "sim" / "seq" / args.tag
+        dur = int(args.duration) if args.duration.is_integer() else args.duration
+        main_sim(out, args.seed, args.viewer_rate, dur, args.alpha or ALPHAS)
+        sys.exit(0)
+    if args.viewer_rate is not None or args.alpha is not None or args.tag is not None:
+        ap.error("--viewer-rate / --alpha / --tag are sim mode only (--mode sim)")
     if args.seed != 2037 and args.out_dir is None:
         ap.error("a seed other than 2037 needs --out-dir (keeps the current set in sequences/)")
     if args.rho != 0.8 and args.out_dir is None:

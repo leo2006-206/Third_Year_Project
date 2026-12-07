@@ -1,7 +1,8 @@
 //! rust_sim: OBM offload simulator (spec kb/specs/rust-sim-v1/spec.md; base doc
-//! kb/project/simulation/timing_model.md). One library + binaries `trace`, `sim` (ticket 04), `clients` (later).
+//! kb/project/simulation/timing_model.md). One library + binaries `trace`, `sim` (ticket 04), `clients` (ticket 06, client overlay).
 
 pub mod cli;
+pub mod clients;
 pub mod config;
 pub mod csvio;
 pub mod des;
