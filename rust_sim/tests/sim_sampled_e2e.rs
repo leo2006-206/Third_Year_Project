@@ -14,10 +14,17 @@ fn dir(name: &str) -> PathBuf {
 }
 
 const P: &str = "/p/a";
+/// D167 offset chain paths: PA has a path offset; PB = PA's layout, other window; PC = same view
+/// 'race', other layout; PD = view 'track' (no offset on gpu, only on llvm).
+const PA: &str = "/offload/show/s.json/0/10/1280/720/race/landscape/1/race|race";
+const PB: &str = "/offload/show/s.json/10/20/1280/720/race/landscape/1/race|race";
+const PC: &str = "/offload/show/s.json/0/10/1280/720/race/portrait/1/race|race";
+const PD: &str = "/offload/show/s.json/0/10/1280/720/track/landscape/1/track|race";
 const FEAT: &str = "n_video,dec_mpix,dec_mbps,n_layers,disp_frac,anim_frac,scaled_frac,chroma_frac,alpha_frac,n_reframe,video_frac,n_anim,out_mpix,seg_frac,path";
 
 /// Model files in `d`: work = decode 0.1 + render 0.2 + encode 0.3 s (only `a`), seg_frac `sf`;
-/// factor om 1, rs 0.5; residual tier gpu = `ratio_lo`..`ratio_hi` linear in q;
+/// factor om 1, rs 0.5; within residual tier gpu = `ratio_lo`..`ratio_hi` linear in q;
+/// offsets (D167): PA gpu 2 (path), PA's layout gpu 3, view race gpu 4, PD llvm 5 (path);
 /// tier cpudec_gpu lognormal mu ln(2) sigma 0; asset path 2 small + 1 video (2 MB), resp 2 MB;
 /// network e0 5, R 2, W 1 MB/RTT; body a0 1, a_rtt 2, b0 3, b_rtt 0.5; U table rtt 0 -> 10 ms,
 /// rtt 20 -> 30 ms (constant).
@@ -33,7 +40,12 @@ fn model_files(d: &Path, sf: f64, ratio_lo: f64, ratio_hi: f64) {
     .unwrap();
     std::fs::write(
         d.join("features.csv"),
-        format!("{FEAT}\n1,1,1,1,1,0,0,0,0,0,1,0,1,{sf},{P}\n2,1,1,1,1,0,0,0,0,0,1,0,1,1,/p/b\n"),
+        format!(
+            "{FEAT}\n1,1,1,1,1,0,0,0,0,0,1,0,1,{sf},{P}\n2,1,1,1,1,0,0,0,0,0,1,0,1,1,/p/b\n{}",
+            [PA, PB, PC, PD]
+                .map(|p| format!("1,1,1,1,1,0,0,0,0,0,1,0,1,1,{p}\n"))
+                .concat()
+        ),
     )
     .unwrap();
     let mut fac = String::from("machine,stage,backend,factor\n");
@@ -57,10 +69,28 @@ fn model_files(d: &Path, sf: f64, ratio_lo: f64, ratio_hi: f64) {
         );
     }
     res += &format!("cpudec_gpu,lognormal,,,{},0,50\n", 2f64.ln());
-    std::fs::write(d.join("residual.csv"), res).unwrap();
+    std::fs::write(d.join("residual_within.csv"), res).unwrap();
+    std::fs::write(
+        d.join("offset.csv"),
+        format!("path,tier,factor,n\n{PA},gpu,2,9\n{PD},llvm,5,9\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("offset_layout.csv"),
+        "layout,tier,factor,n\n1280/720/race/landscape/1/race|race,gpu,3,9\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("offset_view.csv"),
+        "view,tier,factor,n\nrace,gpu,4,9\n",
+    )
+    .unwrap();
     std::fs::write(
         d.join("asset_paths.csv"),
-        format!("path,n_small,small_bytes,n_video,video_bytes,resp_bytes\n{P},2,1000,1,2000000,2000000\n/p/b,0,0,0,0,0\n"),
+        format!(
+            "path,n_small,small_bytes,n_video,video_bytes,resp_bytes\n{P},2,1000,1,2000000,2000000\n/p/b,0,0,0,0,0\n{}",
+            [PA, PB, PC, PD].map(|p| format!("{p},0,0,0,0,0\n")).concat()
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -82,14 +112,18 @@ fn model_files(d: &Path, sf: f64, ratio_lo: f64, ratio_hi: f64) {
 fn slots(d: &Path) -> String {
     let p = |f: &str| d.join(f).display().to_string();
     format!(
-        "[models.work]\nkind = \"sampled\"\ncoef = \"{}\"\nfeatures = \"{}\"\nfactor = \"{}\"\nresidual = \"{}\"\n\
+        "[models.work]\nkind = \"sampled\"\ncoef = \"{}\"\nfeatures = \"{}\"\nfactor = \"{}\"\nwithin = \"{}\"\n\
+         offset = \"{}\"\noffset_layout = \"{}\"\noffset_view = \"{}\"\n\
          [models.asset]\nkind = \"mechanistic\"\nnetwork = \"{}\"\npaths = \"{}\"\n\
          [models.body]\nkind = \"mechanistic\"\nnetwork = \"{}\"\npaths = \"{}\"\n\
          [models.u]\nkind = \"table\"\ntable = \"{}\"\n",
         p("work_coef.csv"),
         p("features.csv"),
         p("factor.csv"),
-        p("residual.csv"),
+        p("residual_within.csv"),
+        p("offset.csv"),
+        p("offset_layout.csv"),
+        p("offset_view.csv"),
         p("network.toml"),
         p("asset_paths.csv"),
         p("network.toml"),
@@ -182,6 +216,53 @@ fn machine_factor_seg_frac_and_lognormal_tier() {
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(col(&r.csv, "worker"), ["rs1", "om1"]);
     assert_eq!(col(&r.csv, "work_ms"), ["150", "600"]);
+}
+
+#[test]
+fn work_offset_chain_path_layout_view_then_one() {
+    let d = dir("offset");
+    model_files(&d, 1.0, 1.0, 1.0);
+    // base work 600 ms on om gpu; PA path 2, PB layout 3, PC view 4, PD none on gpu (its llvm
+    // offset must not leak) -> 1; /p/a short path -> 1; cpudec tier (thin, lognormal 2): no offset
+    let one = [site("om1", "om", "gpu", 0.0)];
+    let r = run(
+        &d,
+        "rr",
+        &one,
+        &[(0, PA), (0, PB), (0, PC), (0, PD), (0, P)],
+        1,
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(
+        col(&r.csv, "work_ms"),
+        ["1200", "1800", "2400", "600", "600"]
+    );
+    let r = run(&d, "rr", &[site("om1", "om", "cpu", 0.0)], &[(0, PA)], 1);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(col(&r.csv, "work_ms"), ["1200"]);
+}
+
+#[test]
+fn pooled_residual_slot_is_refused() {
+    let d = dir("pooled");
+    model_files(&d, 1.0, 1.0, 1.0);
+    std::fs::write(d.join("setup.toml"), "lb = \"rr\"\nfeatures = \"none\"\n").unwrap();
+    let setting = format!(
+        "name = \"t\"\n{}{}",
+        slots(&d).replace("within = ", "residual = "),
+        site("om1", "om", "gpu", 0.0)
+    );
+    std::fs::write(d.join("setting.toml"), setting).unwrap();
+    std::fs::write(d.join("seq.csv"), format!("req_idx,t_ms,path\n0,0,{P}\n")).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_sim"))
+        .args(["--setup", d.join("setup.toml").to_str().unwrap()])
+        .args(["--setting", d.join("setting.toml").to_str().unwrap()])
+        .args(["--seq", d.join("seq.csv").to_str().unwrap()])
+        .args(["--seed", "1", "--out", d.join("out").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("D167"));
 }
 
 #[test]

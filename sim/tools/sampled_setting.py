@@ -38,7 +38,10 @@ kind = "sampled"
 coef = "{md}/work_coef.csv"
 features = "{a.features}"
 factor = "{md}/factor.csv"
-residual = "{md}/residual.csv"
+within = "{md}/residual_within.csv"
+offset = "{md}/offset.csv"
+offset_layout = "{md}/offset_layout.csv"
+offset_view = "{md}/offset_view.csv"
 
 [models.asset]
 kind = "mechanistic"

@@ -1,0 +1,16 @@
+view,tier,factor,n
+core,cpu,0.95959,684
+core,gpu,0.949976,14251
+core,llvm,0.974324,4421
+driver,cpu,1.00504,594
+driver,gpu,1.30373,4853
+driver,llvm,1.02682,1489
+main,cpu,0.969649,477
+main,gpu,0.892329,2791
+main,llvm,1.03285,758
+race,cpu,1.00743,2590
+race,gpu,1.02813,25382
+race,llvm,1.00954,7817
+track,cpu,0.979817,916
+track,gpu,0.971794,5203
+track,llvm,1.01548,1618

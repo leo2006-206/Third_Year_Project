@@ -20,6 +20,11 @@ python3 stat_predict/sim_train/train.py \
     --out-dir sim/model \
     --qq-out temp/figs/sim_train_qq.png
 
+# 1b. FINAL production model (user 12-07, D168): hold-out seeds also train -> sim/model (what the sim uses);
+#     the validation fit (default, train only) is kept in sim/model_trainonly
+python3 stat_predict/sim_train/train.py --out-dir sim/model_trainonly --qq-out temp/figs/sim_train_qq.png
+python3 stat_predict/sim_train/train.py --all-data
+
 # 2. Regenerate the hold-out QQ plot from exported sim/model/ files (prints CLI quantile table)
 python3 stat_predict/sim_train/qq_plot.py --model-dir sim/model --out temp/figs/sim_train_qq.png
 
@@ -33,7 +38,8 @@ Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`
 ## Data scope & split (D159 Q17)
 
 - **Included datasets**: `stat/sitefix`, `stat/sitefix_rho0.6`, `stat/calib1`, `stat/long3600`,
-  `stat/load1.2`, `stat/load1.6`.
+  `stat/load1.2`, `stat/load1.6`; WORK model only: `stat/pathfill_rs` (D167 rs-only path-fill night,
+  train; workers `obm-offload-rs*` = machine rs).
 - **Excluded**: `stat/pre-sitefix`, `stat/old_nonfifo`, `stat/timings`, plot summary CSVs
   (`feature_plot/`, `mfeature_plot/`), bad-run files (`*_e.csv`), and non-site / non-200 rows.
 - **PSC exclusion for work**: PSC runs (`*PSC*.csv`) are skipped in work training because PSC
@@ -64,7 +70,10 @@ Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`
 | `work_coef.csv` | `stage,backend,a,<11 features>` — identical schema to `stat_predict/coef.csv` (`decode\|cpu` added from `calib1/cpudec`) |
 | `factor.csv` | `machine,stage,backend,factor` — hardware speed factors (`om = 1.0`, per-`(stage, backend)` `rs/om`) |
 | `work_params.toml` | `[coloc] beta` and training metadata (`ref_machine`, `weight_mode`, `train_log_rmse`) |
-| `residual.csv` | `tier,mode,q,ratio,mu_log,sigma_log,n` — 1001 empirical quantile knots (`q in [0, 1]`) for thick tiers (`gpu`, `llvm`, `cpu`) and `lognormal` fallback for thin tiers (`cpudec_*`) |
+| `offset.csv` | `path,tier,factor,n` — D167 per-(path, tier) work offset = exp(mean log(measured / predicted)) over train rows (shrink K = 0), thick tiers (`gpu`, `llvm`, `cpu`) only; shared by machines |
+| `offset_layout.csv` | `layout,tier,factor,n` — fallback for paths without a path offset (layout = path minus `/offload/show/<show>/<t0>/<t1>/`) |
+| `offset_view.csv` | `view,tier,factor,n` — next fallback (view = 9th `/` part); no entry at any level -> 1.0 |
+| `residual_within.csv` | `tier,mode,q,ratio,mu_log,sigma_log,n` — what is left after the offset: 1001 empirical knots per thick tier (cells with >= 2 rows, deviation x sqrt(n / (n - 1))); thin tiers (`cpudec_*`) keep the `lognormal` of the whole ratio, no offsets. The pooled `residual.csv` is gone (D167) |
 | `asset_paths.csv` | `path,n_small,small_bytes,n_video,video_bytes,resp_bytes` — per-path asset summary + median response bytes (959 paths; 100% of all stat paths) |
 | `asset_files.csv` | `path_idx,resource,bytes` — compact per-file fetch list (`path_idx` = 0-based row in `asset_paths.csv`) for Alfu asset-cache simulation |
 | `network.toml` | `[asset]` (`e0_ms`, `r_rtt`, `w_mb_per_rtt`, `sigma_log`), `[legs]` (`req_rtt`, `head_rtt`, `total_rtt`), `[body]` (`a0_ms`, `a_rtt`, `b0_ms_per_mb`, `b_rtt_per_mb`) |

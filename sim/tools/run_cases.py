@@ -32,6 +32,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--hit-file-ms', type=float, default=0.0, help='Alfu hit cost per file (ms), sampled_setting.py')
     ap.add_argument('--suffix', default='', help='appended to the sim setting name (variants)')
+    ap.add_argument('--model-dir', default='sim/model', help='trained models (sim/model = all-data, sim/model_trainonly = validation fit)')
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     gen = os.path.join(a.out_dir, 'gen')
@@ -53,7 +54,7 @@ def main():
         name = f'{tag}_sampled_b{a.beta:g}{a.suffix}'
         sampled = f'sim/setting/sampled/{name}.toml'
         sh(['python3', f'{HERE}/sampled_setting.py', trace_setting, sampled, '--beta', str(a.beta), '--name', name,
-            '--hit-file-ms', str(a.hit_file_ms)])
+            '--hit-file-ms', str(a.hit_file_ms), '--model-dir', a.model_dir])
         m = re.match(r'seq_a([0-9.]+)_case([0-9]+)\.csv$', os.path.basename(seq))
         if not m:
             sys.exit(f'{tag}: seq name must be seq_a<alpha>_case<n>.csv')

@@ -1,5 +1,6 @@
 """Truth work model for rust_sim: stat_predict formula refit with joint co-location beta,
-per-(machine, stage, backend) hardware factors, and per-tier empirical residual table.
+per-(machine, stage, backend) hardware factors, per-(path, tier) work OFFSET (fallback layout / view / 1.0)
+and a per-tier within-path residual table (D167; the pooled residual table is gone).
 
 Imports STAGES, backend_key, CostModel from stat_predict/model.py (never modifies stat_predict/).
 """
@@ -272,12 +273,115 @@ def sample_from_residual_table(
     return np.exp(rng.normal(mu, sigma, size=size))
 
 
+# ---- D167 per-(path, tier) offset + within-path residual -------------------------------------------------
+# Path: /offload/show/<show>/<t0>/<t1>/<w>/<h>/<view>/<orient>/<n>/<layers...>
+OFFSET_LEVELS = ("path", "layout", "view")  # lookup order; rust_sim models.rs mirrors it (then 1.0)
+SHRINK_K = 0.0  # pseudo-rows at log 0 (prototype 12-07: K 0 best on hold-out)
+
+
+def path_layout(path: str) -> str:
+    """[Honest] Path minus /offload/show/<show>/<t0>/<t1>/ (= resolution / view / layout / layers)."""
+    return "/".join(path.split("/")[6:])
+
+
+def path_view(path: str) -> str:
+    """[Honest] The view part of a path (track, race, driver, ...); '' if the path is too short."""
+    parts = path.split("/")
+    return parts[8] if len(parts) > 8 else ""
+
+
+def _level_key(level: str, path: str) -> str:
+    return {"path": path, "layout": path_layout(path), "view": path_view(path)}[level]
+
+
+@dataclass
+class WorkResidual:
+    """offsets[level] = {(key, tier): factor}, n[level] = {(key, tier): rows}; within = residual table
+    (tier, mode, q, ratio, mu_log, sigma_log, n) of what is left after the offset."""
+
+    offsets: dict[str, dict[tuple[str, str], float]]
+    counts: dict[str, dict[tuple[str, str], int]]
+    within: pd.DataFrame
+
+    def factor(self, path: str, tier: str) -> float:
+        """[Honest] Offset of (path, tier): path -> layout -> view -> 1.0 (first level that has it)."""
+        for level in OFFSET_LEVELS:
+            f = self.offsets[level].get((_level_key(level, path), tier))
+            if f is not None:
+                return f
+        return 1.0
+
+    def factors(self, paths: np.ndarray, tiers: np.ndarray) -> np.ndarray:
+        cache: dict[tuple[str, str], float] = {}
+        out = np.empty(len(paths), dtype=np.float64)
+        for i, k in enumerate(zip(paths, tiers)):
+            if k not in cache:
+                cache[k] = self.factor(*k)
+            out[i] = cache[k]
+        return out
+
+
+def build_work_residual(
+    ratios: np.ndarray,
+    paths: np.ndarray,
+    tiers: np.ndarray,
+    min_empirical_n: int = MIN_EMPIRICAL_N,
+    shrink_k: float = SHRINK_K,
+    n_knots: int = N_QUANTILE_KNOTS,
+) -> WorkResidual:
+    """[Honest] D167: offset = exp(shrunk mean log ratio) per (path | layout | view, tier) for THICK tiers
+    (>= min_empirical_n rows); within = empirical table of log ratio minus its path offset per thick tier
+    (cells with >= 2 rows, deviation scaled by sqrt(n / (n - 1)) so a cell's own mean does not shrink it).
+    THIN tiers (cpudec_*): no offsets, within = lognormal of the whole ratio (unchanged, D160 Q20)."""
+    ok = np.isfinite(ratios) & (ratios > 0)
+    d = pd.DataFrame({"lr": np.log(ratios[ok]), "path": paths[ok], "tier": tiers[ok]})
+    n_tier = d.groupby("tier").size()
+    thick = set(n_tier[n_tier >= min_empirical_n].index)
+    dt = d[d["tier"].isin(thick)].copy()
+
+    offsets: dict[str, dict[tuple[str, str], float]] = {}
+    counts: dict[str, dict[tuple[str, str], int]] = {}
+    for level in OFFSET_LEVELS:
+        dt["key"] = [_level_key(level, p) for p in dt["path"]]
+        g = dt.groupby(["key", "tier"])["lr"].agg(["sum", "size"])
+        offsets[level] = {k: float(np.exp(s / (n + shrink_k))) for k, s, n in zip(g.index, g["sum"], g["size"])}
+        counts[level] = {k: int(n) for k, n in zip(g.index, g["size"])}
+
+    cell = dt.groupby(["path", "tier"])["lr"]
+    n_cell = cell.transform("size").to_numpy(dtype=np.float64)
+    dev = dt["lr"].to_numpy() - cell.transform("mean").to_numpy()
+    keep = n_cell >= 2
+    left = pd.DataFrame(
+        {"tier": dt["tier"].to_numpy()[keep], "r": np.exp(dev[keep] * np.sqrt(n_cell[keep] / (n_cell[keep] - 1.0)))}
+    )
+    within = pd.concat(
+        [
+            build_residual_table(left["r"].to_numpy(), left["tier"].to_numpy(dtype=object), 0, n_knots),
+            build_residual_table(
+                d["lr"].map(np.exp).to_numpy()[~d["tier"].isin(thick).to_numpy()],
+                d["tier"].to_numpy(dtype=object)[~d["tier"].isin(thick).to_numpy()],
+                10**12,
+                n_knots,
+            ),
+        ],
+        ignore_index=True,
+    )
+    return WorkResidual(offsets=offsets, counts=counts, within=within)
+
+
+def sample_work_ratio(wr: WorkResidual, paths: np.ndarray, tier: str, n_mc: int, rng: np.random.Generator) -> np.ndarray:
+    """[Honest] (len(paths), n_mc) ratios = offset(path, tier) x within draw (what the sim draws per request)."""
+    off = wr.factors(paths, np.full(len(paths), tier, dtype=object))
+    return off[:, None] * sample_from_residual_table(wr.within, tier, len(paths) * n_mc, rng).reshape(len(paths), n_mc)
+
+
 def export_work_models(
     out_dir: Path,
     wm: WorkModelResult,
-    res_df: pd.DataFrame,
+    wr: WorkResidual,
 ) -> None:
-    """[Dishonest I/O] Write work_coef.csv, factor.csv, residual.csv, and work_params.toml into out_dir."""
+    """[Dishonest I/O] Write work_coef.csv, factor.csv, offset{,_layout,_view}.csv, residual_within.csv and
+    work_params.toml into out_dir; removes a stale pooled residual.csv (D167)."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. work_coef.csv — exact same column schema as stat_predict/coef.csv
@@ -299,9 +403,19 @@ def export_work_models(
         out_dir / "factor.csv", index=False
     )
 
-    # 3. residual.csv — empirical quantile table per thick tier + lognormal fallback for thin tiers
-    res_out = res_df.copy()
-    res_out.to_csv(out_dir / "residual.csv", index=False, float_format="%.6g")
+    # 3. D167 offsets (path / layout / view, tier) + within-path residual table; pooled residual.csv removed
+    for level, fname in zip(OFFSET_LEVELS, ("offset.csv", "offset_layout.csv", "offset_view.csv")):
+        rows = sorted(wr.offsets[level].items())
+        pd.DataFrame(
+            {
+                level: [k[0] for k, _ in rows],
+                "tier": [k[1] for k, _ in rows],
+                "factor": [f for _, f in rows],
+                "n": [wr.counts[level][k] for k, _ in rows],
+            }
+        ).to_csv(out_dir / fname, index=False, float_format="%.6g")
+    wr.within.to_csv(out_dir / "residual_within.csv", index=False, float_format="%.6g")
+    (out_dir / "residual.csv").unlink(missing_ok=True)
 
     # 4. work_params.toml — co-location beta and training metadata
     toml_txt = "\n".join(
@@ -315,14 +429,15 @@ def export_work_models(
             f'weight_mode = "{wm.weight_mode}"',
             f"train_log_rmse = {wm.train_log_rmse:.6f}",
             f"min_empirical_n = {MIN_EMPIRICAL_N}",
+            f"offset_shrink_k = {SHRINK_K:g}",
             "",
         ]
     )
     (out_dir / "work_params.toml").write_text(toml_txt)
 
 
-def load_exported_work_model(model_dir: Path) -> tuple[WorkModelResult, pd.DataFrame]:
-    """[Dishonest I/O] Reload exported work_coef.csv, factor.csv, residual.csv, and work_params.toml."""
+def load_exported_work_model(model_dir: Path) -> tuple[WorkModelResult, WorkResidual]:
+    """[Dishonest I/O] Reload exported work_coef.csv, factor.csv, offsets, residual_within.csv, work_params.toml."""
     coef_df = pd.read_csv(model_dir / "work_coef.csv")
     coef_dict: dict[str, dict[str, float]] = {}
     for _, row in coef_df.iterrows():
@@ -352,5 +467,11 @@ def load_exported_work_model(model_dir: Path) -> tuple[WorkModelResult, pd.DataF
         ref_machine=ref_machine,
         weight_mode=str(params["meta"]["weight_mode"]),
     )
-    res_df = pd.read_csv(model_dir / "residual.csv")
-    return wm, res_df
+    offsets: dict[str, dict[tuple[str, str], float]] = {}
+    counts: dict[str, dict[tuple[str, str], int]] = {}
+    for level, fname in zip(OFFSET_LEVELS, ("offset.csv", "offset_layout.csv", "offset_view.csv")):
+        o = pd.read_csv(model_dir / fname, dtype={level: str, "tier": str}, keep_default_na=False)
+        offsets[level] = {(k, t): float(f) for k, t, f in zip(o[level], o["tier"], o["factor"])}
+        counts[level] = {(k, t): int(n) for k, t, n in zip(o[level], o["tier"], o["n"])}
+    within = pd.read_csv(model_dir / "residual_within.csv")
+    return wm, WorkResidual(offsets=offsets, counts=counts, within=within)

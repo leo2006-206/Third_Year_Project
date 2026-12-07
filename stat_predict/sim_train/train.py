@@ -16,6 +16,7 @@ REPO_ROOT = SIM_TRAIN_DIR.parent.parent
 if str(SIM_TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(SIM_TRAIN_DIR))
 
+import data  # noqa: E402
 from data import (  # noqa: E402
     load_feature_lookup,
     load_work_dataset,
@@ -28,7 +29,7 @@ from qq_plot import make_qq_plot  # noqa: E402
 from work_model import (  # noqa: E402
     EXCLUDED_FIT_TIERS,
     MIN_EMPIRICAL_N,
-    build_residual_table,
+    build_work_residual,
     export_work_models,
     fit_work_model,
     predict_work_mean,
@@ -63,8 +64,10 @@ def run_training(
     wm = fit_work_model(df_tr, feat_tr, col_idx, ref_machine="om", weight_mode=weight_mode)
     pred_tr = predict_work_mean(wm, df_tr, feat_tr, col_idx, apply_coloc=True)
     tr_ratios = df_tr["work"].to_numpy(dtype=np.float64) / pred_tr
-    res_df = build_residual_table(tr_ratios, df_tr["tier"].to_numpy(dtype=object), min_empirical_n=MIN_EMPIRICAL_N)
-    export_work_models(out_dir, wm, res_df)
+    wr = build_work_residual(
+        tr_ratios, df_tr["path"].to_numpy(dtype=object), df_tr["tier"].to_numpy(dtype=object), min_empirical_n=MIN_EMPIRICAL_N
+    )
+    export_work_models(out_dir, wm, wr)
 
     # 2. Mechanistic network models + per-path asset catalog
     print("[sim_train] building asset path catalog from cache-run [ASSET] site logs & fitting network models...")
@@ -80,7 +83,7 @@ def run_training(
         feat_ho=feat_ho,
         col_idx=col_idx,
         wm=wm,
-        res_df=res_df,
+        wr=wr,
         net=net,
         net_df=net_df,
     )
@@ -89,7 +92,7 @@ def run_training(
 
     # 4. Hold-out QQ plot (follows kb/project/plot.md CLI OUTPUT RULE)
     if qq_out is not None:
-        ho_samples = sample_holdout_work(wm, res_df, df_ho, feat_ho, col_idx)
+        ho_samples = sample_holdout_work(wm, wr, df_ho, feat_ho, col_idx)
         print(make_qq_plot(ho_samples, qq_out))
 
 
@@ -99,10 +102,18 @@ def main():
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "sim/model", help="Output directory (default: sim/model)")
     ap.add_argument("--qq-out", type=Path, default=REPO_ROOT / "temp/figs/sim_train_qq.png", help="Hold-out QQ plot PNG path")
     ap.add_argument("--no-qq", action="store_true", help="Skip QQ plot generation")
+    ap.add_argument(
+        "--all-data",
+        action="store_true",
+        help="final refit: hold-out seeds also train (production model -> sim/model); validation = default fit -> sim/model_trainonly",
+    )
     ap.add_argument("--asset-root", action="append", type=Path, default=[], help="Extra asset root (for obm/ shows)")
     ap.add_argument("--weight-mode", choices=("irls", "1/y"), default="irls", help="Stage NNLS weighting (default: irls)")
     args = ap.parse_args()
 
+    if args.all_data:
+        data.set_all_data()
+        args.no_qq = True  # no hold-out rows left to plot
     stat_root = args.stat_root.resolve() if args.stat_root else resolve_default_stat_root(REPO_ROOT)
     out_dir = args.out_dir.resolve()
     qq_out = None if args.no_qq else args.qq_out.resolve()

@@ -2,6 +2,8 @@
 
 Dataset scope (D159 Q17):
   INCLUDE: stat/sitefix, stat/sitefix_rho0.6, stat/calib1, stat/long3600, stat/load1.2, stat/load1.6
+  WORK ONLY (D167): stat/pathfill_rs (rs-only path-fill night 12-07, rr none; train) -> work model + offsets,
+  not the network models (no mct_none rows, no [ASSET] logs).
   HOLD OUT: seeds 2042-2045 (seed2042..seed2045) + calib1/s2049
   EXCLUDE: stat/pre-sitefix, stat/old_nonfifo, stat/timings, bad runs (*_e.csv), plot summary CSVs.
 """
@@ -32,7 +34,19 @@ INCLUDED_DATASETS = (
     "load1.6",
 )
 
+# Extra datasets for the WORK model only (D167 path-fill: rs-only sites named obm-offload-rs*).
+WORK_EXTRA_DATASETS = ("pathfill_rs",)
+
 HOLDOUT_MARKERS = ("seed2042", "seed2043", "seed2044", "seed2045", "s2049")
+
+
+def set_all_data() -> None:
+    """Final refit (user 12-07): every run is TRAIN (hold-out seeds included) -> the sim's production model.
+    Validation numbers come only from the default train-only fit (sim/model_trainonly)."""
+    global HOLDOUT_MARKERS
+    HOLDOUT_MARKERS = ()
+
+
 SKIP_DIR_PARTS = ("feature_plot", "mfeature_plot")
 
 # Per-tag netem RTT delays (ms) for calib1 (default elsewhere: om=30, rs=60)
@@ -129,10 +143,10 @@ def classify_run(csv_path: Path, stat_root: Path) -> RunMeta:
     )
 
 
-def discover_run_csvs(stat_root: Path) -> list[Path]:
-    """[Dishonest I/O] List valid run CSVs in INCLUDED_DATASETS, skipping plots and *_e bad runs."""
+def discover_run_csvs(stat_root: Path, datasets: tuple[str, ...] = INCLUDED_DATASETS) -> list[Path]:
+    """[Dishonest I/O] List valid run CSVs in `datasets`, skipping plots and *_e bad runs."""
     out: list[Path] = []
-    for ds in INCLUDED_DATASETS:
+    for ds in datasets:
         ds_dir = stat_root / ds
         if not ds_dir.exists():
             continue
@@ -159,13 +173,20 @@ def site_config_for_port(port: str, is_c2: bool, tag: str) -> tuple[str, str, st
     return PORT_BACKENDS[port]
 
 
+def machine_of_worker(worker: pd.Series) -> np.ndarray:
+    """[Honest] Physical laptop of a worker: rs = 10.10.* (om-hosted main reaches rs by IP) or obm-offload-rs*
+    (rs-only runs, D167 path-fill); everything else (obm-offload-om*) = om."""
+    w = worker.astype(str)
+    return np.where(w.str.startswith("10.10.") | w.str.startswith("obm-offload-rs"), "rs", "om")
+
+
 def compute_keff(df: pd.DataFrame, d_om: float, d_rs: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """[Honest] Co-location k_eff per request (temp/calib1/coloc_fit.py method).
 
     k_eff = time-averaged count of OTHER sites on the same physical laptop in their work phase
     during this request's work phase [ws, we].
     """
-    machines = np.where(df["worker"].str.startswith("10.10."), "rs", "om")
+    machines = machine_of_worker(df["worker"])
     ports = df["worker"].str[-4:].to_numpy(dtype=object)
     d = np.where(machines == "rs", d_rs, d_om)
     arr = df["send_epoch_ms"].to_numpy(dtype=np.float64) + df["wait_ms"].to_numpy(dtype=np.float64) + d
@@ -229,7 +250,7 @@ def iter_work_runs(stat_root: Path, include_psc: bool = False) -> Iterator[tuple
         "encode_ms",
         "path",
     ]
-    for csv_path in discover_run_csvs(stat_root):
+    for csv_path in discover_run_csvs(stat_root, INCLUDED_DATASETS + WORK_EXTRA_DATASETS):
         meta = classify_run(csv_path, stat_root)
         if meta.is_psc and not include_psc:
             continue

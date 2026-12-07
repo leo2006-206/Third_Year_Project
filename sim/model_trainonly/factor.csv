@@ -1,0 +1,17 @@
+machine,stage,backend,factor
+om,decode,cpu,1
+om,decode,gpu,1
+om,encode,cpu+cpu,1
+om,encode,gpu+cpu,1
+om,encode,llvmpipe+cpu,1
+om,render,cpu,1
+om,render,gpu,1
+om,render,llvmpipe,1
+rs,decode,cpu,0.872107
+rs,decode,gpu,0.713049
+rs,encode,cpu+cpu,0.796519
+rs,encode,gpu+cpu,0.809337
+rs,encode,llvmpipe+cpu,0.786553
+rs,render,cpu,0.848627
+rs,render,gpu,0.853605
+rs,render,llvmpipe,0.704308

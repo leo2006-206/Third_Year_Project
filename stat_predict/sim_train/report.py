@@ -6,8 +6,10 @@ import pandas as pd
 from network_model import NetworkModelResult
 from work_model import (
     WorkModelResult,
+    OFFSET_LEVELS,
+    WorkResidual,
     predict_work_mean,
-    sample_from_residual_table,
+    sample_work_ratio,
 )
 
 
@@ -26,7 +28,7 @@ def _fmt_err(mod: float, obs: float) -> str:
 
 def sample_holdout_work(
     wm: WorkModelResult,
-    res_df: pd.DataFrame,
+    wr: WorkResidual,
     df_ho: pd.DataFrame,
     feat_ho: np.ndarray,
     col_idx: dict[str, int],
@@ -43,7 +45,7 @@ def sample_holdout_work(
             continue
         obs = df_ho["work"].to_numpy(dtype=np.float64)[mask]
         p = pred_ho[mask]
-        draws = sample_from_residual_table(res_df, tier, len(p) * n_mc, rng).reshape(len(p), n_mc)
+        draws = sample_work_ratio(wr, df_ho["path"].to_numpy(dtype=object)[mask], tier, n_mc, rng)
         sim = (p[:, None] * draws).ravel()
         out[tier] = (obs, p, sim)
     return out
@@ -57,7 +59,7 @@ def build_report_text(
     feat_ho: np.ndarray,
     col_idx: dict[str, int],
     wm: WorkModelResult,
-    res_df: pd.DataFrame,
+    wr: WorkResidual,
     net: NetworkModelResult,
     net_df: pd.DataFrame,
     n_mc: int = 50,
@@ -97,37 +99,41 @@ def build_report_text(
         nz = "  ".join(f"{k}={v:.4f}" for k, v in c.items() if k == "a" or v > 1e-6)
         lines.append(f"  {key:20s}: {nz}")
 
-    # 3. Residual summary
+    # 3. D167 offsets + within-path residual
     lines.append("")
-    lines.append("3. Work Residual Table Summary (measured / predicted, train split)")
+    lines.append("3. Work Offset (per path / layout / view, tier) + Within-Path Residual (train split, D167)")
     lines.append("-" * 72)
-    pred_tr = predict_work_mean(wm, df_train_fit, feat_tr, col_idx, apply_coloc=True)
-    r_tr = df_train_fit["work"].to_numpy(dtype=np.float64) / pred_tr
-    tr_tmp = df_train_fit[["tier", "path"]].copy()
-    tr_tmp["r"] = r_tr
-    tr_tmp["lr"] = np.log(r_tr)
-    lines.append(f"{'tier':14s} {'mode':10s} {'n':>6s} {'med':>6s} {'p10':>6s} {'p90':>6s} {'p99':>6s} {'sig_tot':>8s} {'sig_in':>8s} {'sig_bet':>8s}")
-    for tier, grp in res_df.groupby("tier", sort=True):
+    for level in OFFSET_LEVELS:
+        f = np.array(list(wr.offsets[level].values()))
+        if len(f):
+            p1, p50, p99 = np.percentile(f, [1, 50, 99])
+            lines.append(f"  offsets by {level:6s}: {len(f):6d} (key, tier) cells, factor p1 {p1:.2f} p50 {p50:.2f} p99 {p99:.2f}")
+    lines.append(f"{'tier':14s} {'mode':10s} {'n':>6s} {'p10':>6s} {'med':>6s} {'p90':>6s} {'p99':>6s} {'sig_log':>8s}")
+    for tier, grp in wr.within.groupby("tier", sort=True):
         mode = str(grp["mode"].iloc[0])
         n = int(grp["n"].iloc[0])
-        sig_tot = float(grp["sigma_log"].iloc[0])
-        sub_tr = tr_tmp[tr_tmp["tier"] == tier]
-        if len(sub_tr) > 0:
-            p10, p50, p90, p99 = np.percentile(sub_tr["r"].values, [10, 50, 90, 99])
-            path_med = sub_tr.groupby("path")["lr"].transform("median")
-            sig_in = float((sub_tr["lr"] - path_med).std()) if len(sub_tr) > 1 else 0.0
-            sig_bet = float(sub_tr.groupby("path")["lr"].median().std()) if sub_tr["path"].nunique() > 1 else 0.0
+        if mode == "empirical":
+            g = grp.sort_values("q")
+            p10, p50, p90, p99 = (float(np.interp(q, g["q"], g["ratio"])) for q in (0.1, 0.5, 0.9, 0.99))
         else:
-            p10 = p50 = p90 = p99 = sig_in = sig_bet = float("nan")
-        lines.append(
-            f"{tier:14s} {mode:10s} {n:6d} {p50:6.3f} {p10:6.3f} {p90:6.3f} {p99:6.3f} {sig_tot:8.3f} {sig_in:8.3f} {sig_bet:8.3f}"
-        )
+            p10 = p50 = p90 = p99 = float("nan")
+        lines.append(f"{tier:14s} {mode:10s} {n:6d} {p10:6.3f} {p50:6.3f} {p90:6.3f} {p99:6.3f} {float(grp['sigma_log'].iloc[0]):8.3f}")
+    ho_cov = np.mean([(p, t) in wr.offsets["path"] for p, t in zip(df_ho["path"], df_ho["tier"])]) if len(df_ho) else float("nan")
+    lines.append(f"Hold-out rows with a per-path offset: {100.0 * ho_cov:.1f} % (rest: layout / view / 1.0)")
+    if len(df_ho):
+        pred_ho = predict_work_mean(wm, df_ho, feat_ho, col_idx, apply_coloc=True)
+        lr = np.log(df_ho["work"].to_numpy(dtype=np.float64) / pred_ho)
+        left = lr - np.log(wr.factors(df_ho["path"].to_numpy(dtype=object), df_ho["tier"].to_numpy(dtype=object)))
+        for tier in ("gpu", "llvm", "cpu"):
+            m = df_ho["tier"].to_numpy(dtype=object) == tier
+            if m.any():
+                lines.append(f"  hold-out {tier:4s}: sd_log before offset {lr[m].std():.3f}, after {left[m].std():.3f}, mean ratio left {np.exp(left[m]).mean():.3f}")
 
     # 4. Hold-out work distribution per tier (PRIMARY SEAM S4 CHECK)
     lines.append("")
     lines.append(f"4. Hold-Out Work Distribution per Tier (obs vs model, {n_mc}x MC draws, units: seconds)")
     lines.append("-" * 72)
-    ho_samples = sample_holdout_work(wm, res_df, df_ho, feat_ho, col_idx, n_mc=n_mc, seed=seed)
+    ho_samples = sample_holdout_work(wm, wr, df_ho, feat_ho, col_idx, n_mc=n_mc, seed=seed)
     lines.append(
         f"{'tier':6s} {'n':>6s} | {'obs mean/p50/p90/p99 (s)':27s} | {'mod mean/p50/p90/p99 (s)':27s} | {'err mean/p50/p90/p99':26s}"
     )
@@ -169,7 +175,7 @@ def build_report_text(
     for sname, smask in subsets:
         if not smask.any():
             continue
-        sub_samples = sample_holdout_work(wm, res_df, df_ho[smask].reset_index(drop=True), feat_ho[smask], col_idx, n_mc=n_mc, seed=seed)
+        sub_samples = sample_holdout_work(wm, wr, df_ho[smask].reset_index(drop=True), feat_ho[smask], col_idx, n_mc=n_mc, seed=seed)
         lines.append(f"  [{sname}]")
         for tier in ("gpu", "llvm", "cpu"):
             if tier not in sub_samples:
@@ -184,13 +190,6 @@ def build_report_text(
             )
 
     lines.append("")
-    lines.append("Note on GPU/LLVM p99 overshoot under D160 Q22 (no per-path bias split):")
-    lines.append("  Mean work per tier is within 0.3-1.5% on hold-out (gpu +1.5%, llvm +0.5%, cpu -0.3%).")
-    lines.append("  On GPU, within-path noise is small (sig_in ~0.068), while between-path bias is larger")
-    lines.append("  (sig_bet ~0.109), driven by high-motion f1/f1_full driver encode (~2.8 s vs ~1.8 s pred,")
-    lines.append("  ratio 1.35-1.65) vs forecast (work 6.8-8.5 s, ratio ~0.99 +/- 0.06). Resampling one")
-    lines.append("  tier-wide empirical ratio independently onto forecast inflates GPU p99 (+18-19%).")
-
     # 5. Network models evaluation
     lines.append("")
     lines.append("5. Mechanistic Network Models (fit on non-holdout mct_none rows)")

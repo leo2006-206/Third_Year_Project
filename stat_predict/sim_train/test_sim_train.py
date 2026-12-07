@@ -27,6 +27,7 @@ from data import (  # noqa: E402
     classify_run,
     compute_keff,
     discover_run_csvs,
+    machine_of_worker,
     site_config_for_port,
 )
 from network_model import (  # noqa: E402
@@ -40,8 +41,12 @@ from network_model import (  # noqa: E402
 from work_model import (  # noqa: E402
     MIN_EMPIRICAL_N,
     build_residual_table,
+    build_work_residual,
     export_work_models,
     fit_work_model,
+    load_exported_work_model,
+    path_layout,
+    path_view,
     predict_work_mean,
     sample_from_residual_table,
 )
@@ -237,6 +242,84 @@ class TestWorkModelRecovery(unittest.TestCase):
         self.assertGreater(float(np.min(draws_ln)), 0.0)
 
 
+class TestWorkOffsets(unittest.TestCase):
+    """D167: per-(path, tier) offset with layout / view / 1.0 fallback + within-path residual."""
+
+    P1 = "/offload/show/f1.json/60/70/1280/720/race/landscape/4/race|race/driver|Sam"
+    P2 = "/offload/show/f1.json/80/90/1280/720/race/landscape/4/race|race/driver|Sam"  # same layout as P1
+    P3 = "/offload/show/x.json/0/10/1280/720/race/portrait/1/race|race"  # same view only
+
+    def test_all_data_makes_holdout_train(self):
+        import data as data_mod
+        root = Path("/x/stat")
+        f = root / "sitefix" / "seed2042" / "run_a1.2_c1" / "mct_none_1.csv"
+        self.assertEqual(classify_run(f, root).split, "holdout")
+        saved = data_mod.HOLDOUT_MARKERS
+        try:
+            data_mod.set_all_data()
+            self.assertEqual(classify_run(f, root).split, "train")
+        finally:
+            data_mod.HOLDOUT_MARKERS = saved
+
+    def test_rs_only_workers_are_rs(self):
+        w = pd.Series(["10.10.0.2:7010", "obm-offload-rs1:7010", "obm-offload-om2:7020"])
+        self.assertEqual(list(machine_of_worker(w)), ["rs", "rs", "om"])
+
+    def test_path_parts(self):
+        self.assertEqual(path_layout(self.P1), "1280/720/race/landscape/4/race|race/driver|Sam")
+        self.assertEqual(path_layout(self.P1), path_layout(self.P2))
+        self.assertEqual(path_view(self.P3), "race")
+
+    def _fit(self):
+        rng = np.random.default_rng(7)
+        paths, tiers, r = [], [], []
+        # gpu: P1 offset 1.3, P3 offset 0.8, within noise sd 0.05; thin tier cpudec_gpu (lognormal, no offsets)
+        for p, off in ((self.P1, 1.3), (self.P3, 0.8)):
+            for _ in range(300):
+                paths.append(p)
+                tiers.append("gpu")
+                r.append(off * np.exp(rng.normal(0.0, 0.05)))
+        for _ in range(20):
+            paths.append(self.P1)
+            tiers.append("cpudec_gpu")
+            r.append(np.exp(rng.normal(0.1, 0.2)))
+        return build_work_residual(np.array(r), np.array(paths, dtype=object), np.array(tiers, dtype=object), min_empirical_n=200)
+
+    def test_offset_lookup_chain(self):
+        wr = self._fit()
+        self.assertAlmostEqual(wr.factor(self.P1, "gpu"), 1.3, delta=0.02)
+        self.assertAlmostEqual(wr.factor(self.P2, "gpu"), wr.factor(self.P1, "gpu"))  # layout fallback
+        p4 = "/offload/show/y.json/0/10/640/360/race/x/1/a"  # view 'race' only: mean of both paths
+        self.assertAlmostEqual(wr.factor(p4, "gpu"), float(np.exp((np.log(1.3) + np.log(0.8)) / 2)), delta=0.02)
+        self.assertEqual(wr.factor("/offload/show/y.json/0/10/640/360/track/x/1/a", "gpu"), 1.0)
+        self.assertEqual(wr.factor(self.P1, "llvm"), 1.0)
+        self.assertEqual(wr.factor(self.P1, "cpudec_gpu"), 1.0)  # thin tier: no offsets
+
+    def test_within_is_what_is_left(self):
+        wr = self._fit()
+        g = wr.within[wr.within["tier"] == "gpu"]
+        self.assertEqual(set(g["mode"]), {"empirical"})
+        self.assertAlmostEqual(float(np.interp(0.5, g["q"], g["ratio"])), 1.0, delta=0.01)
+        self.assertAlmostEqual(float(g["sigma_log"].iloc[0]), 0.05, delta=0.006)
+        thin = wr.within[wr.within["tier"] == "cpudec_gpu"]
+        self.assertEqual(list(thin["mode"]), ["lognormal"])
+        self.assertAlmostEqual(float(thin["mu_log"].iloc[0]), 0.1, delta=0.1)
+
+    def test_export_round_trip(self):
+        wr = self._fit()
+        wm = fit_work_model.__globals__["WorkModelResult"](
+            cost_model=fit_work_model.__globals__["CostModel"](coef={}, machine_factor={"om": 1.0}),
+            factors={}, beta=0.1, train_log_rmse=0.0, ref_machine="om", weight_mode="irls",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "residual.csv").write_text("stale")
+            export_work_models(Path(td), wm, wr)
+            self.assertFalse((Path(td) / "residual.csv").exists())
+            _, wr2 = load_exported_work_model(Path(td))
+        for p in (self.P1, self.P2, self.P3):
+            self.assertAlmostEqual(wr2.factor(p, "gpu"), wr.factor(p, "gpu"), places=5)
+
+
 class TestNetworkModelRecovery(unittest.TestCase):
     def test_parse_asset_site_log_and_psc_filter(self):
         sample_log = "\n".join(
@@ -317,7 +400,10 @@ class TestExportedModelArtifacts(unittest.TestCase):
         required = [
             "work_coef.csv",
             "factor.csv",
-            "residual.csv",
+            "offset.csv",
+            "offset_layout.csv",
+            "offset_view.csv",
+            "residual_within.csv",
             "asset_paths.csv",
             "network.toml",
             "u_table.csv",
@@ -363,8 +449,19 @@ class TestExportedModelArtifacts(unittest.TestCase):
         self.assertGreaterEqual(len(rs_rows), 7)
         self.assertTrue(((rs_rows["factor"] > 0.5) & (rs_rows["factor"] < 1.1)).all())
 
+    def test_no_pooled_residual(self):
+        self.assertFalse((self.MODEL_DIR / "residual.csv").exists(), "D167: pooled residual table removed")
+
+    def test_offset_tables(self):
+        for name, key in (("offset.csv", "path"), ("offset_layout.csv", "layout"), ("offset_view.csv", "view")):
+            df = pd.read_csv(self.MODEL_DIR / name)
+            self.assertEqual(list(df.columns), [key, "tier", "factor", "n"])
+            self.assertTrue((df["factor"] > 0).all() and (df["n"] >= 1).all())
+            self.assertEqual(set(df["tier"]), {"gpu", "llvm", "cpu"})
+            self.assertFalse(df.duplicated([key, "tier"]).any())
+
     def test_residual_table(self):
-        df = pd.read_csv(self.MODEL_DIR / "residual.csv")
+        df = pd.read_csv(self.MODEL_DIR / "residual_within.csv")
         self.assertEqual(list(df.columns), ["tier", "mode", "q", "ratio", "mu_log", "sigma_log", "n"])
         for t in ("gpu", "llvm", "cpu"):
             sub = df[df["tier"] == t]

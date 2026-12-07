@@ -3,10 +3,10 @@
 
 [asset]
 # asset_ms = (n_small + n_video) * (e0_ms + r_rtt * rtt_ms) + (video_bytes / 1e6) * rtt_ms / w_mb_per_rtt
-e0_ms = 7.258242
-r_rtt = 1.860547
-w_mb_per_rtt = 1.847541
-sigma_log = 0.294839
+e0_ms = 7.260725
+r_rtt = 1.857296
+w_mb_per_rtt = 1.896231
+sigma_log = 0.304759
 
 [legs]
 # non-blocking main <-> site network legs: req_rtt * rtt_ms + head_rtt * rtt_ms = total_rtt * rtt_ms
@@ -16,7 +16,7 @@ total_rtt = 2.098091
 
 [body]
 # body_ms = (a0_ms + a_rtt * rtt_ms) + (b0_ms_per_mb + b_rtt_per_mb * rtt_ms) * (resp_bytes / 1e6)
-a0_ms = 2.801272
-a_rtt = 5.902965
-b0_ms_per_mb = 5.202758
-b_rtt_per_mb = 2.787266
+a0_ms = 2.800147
+a_rtt = 5.935239
+b0_ms_per_mb = 5.203080
+b_rtt_per_mb = 2.774168

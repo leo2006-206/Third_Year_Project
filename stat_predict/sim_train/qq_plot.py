@@ -179,8 +179,8 @@ def main():
     df_ho = df_all[ho_mask].reset_index(drop=True)
     feat_ho = feat_all[ho_mask]
 
-    wm, res_df = load_exported_work_model(args.model_dir)
-    ho_samples = sample_holdout_work(wm, res_df, df_ho, feat_ho, col_idx)
+    wm, wr = load_exported_work_model(args.model_dir)
+    ho_samples = sample_holdout_work(wm, wr, df_ho, feat_ho, col_idx)
     print(make_qq_plot(ho_samples, args.out))
 
 

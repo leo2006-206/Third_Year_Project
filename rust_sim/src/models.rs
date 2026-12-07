@@ -6,11 +6,14 @@
 //! Kinds (files = sim/model/ from stat_predict/sim_train, schemas in its README):
 //! - `fixed`  (any slot): `ms` = constant (hand-made tests).
 //! - work `sampled`: `coef` (work_coef.csv), `features` (stat_predict/features.csv), `factor`
-//!   (factor.csv), `residual` (residual.csv). work = sum over stages of
-//!   (a + sum beta x) x factor[machine, stage, backend] x seg_frac, x ONE residual draw per
-//!   request for the site's tier (empirical inverse CDF, or lognormal for thin tiers); the
-//!   co-location (1 + beta k) is applied by the engine (setting.beta). Same formula as
-//!   sim_train/work_model.py _predict_uncoloc + sample_from_residual_table.
+//!   (factor.csv), `offset` / `offset_layout` / `offset_view` (offset*.csv), `within`
+//!   (residual_within.csv). work = sum over stages of (a + sum beta x) x factor[machine, stage,
+//!   backend] x seg_frac, x OFFSET(path, tier) x ONE within-path residual draw per request for the
+//!   site's tier (empirical inverse CDF, or lognormal for thin tiers). Offset (D167) = first of
+//!   (path, tier) -> (layout, tier) -> (view, tier) -> 1.0 (layout = path minus
+//!   /offload/show/<show>/<t0>/<t1>/, view = 9th '/' part). The co-location (1 + beta k) is applied
+//!   by the engine (setting.beta). Same formula as sim_train/work_model.py _predict_uncoloc x
+//!   WorkResidual.factor x sample_from_residual_table.
 //! - asset `mechanistic`: `network` (network.toml [asset]), `paths` (asset_paths.csv):
 //!   (n_small + n_video) x (e0 + R x RTT) + video MB x RTT / W (deterministic; mean fit).
 //!   Optional `files` (asset_files.csv) + `hit_file_ms`: per-resource list for the Alfu asset cache;
@@ -192,9 +195,40 @@ struct WorkModel {
     seg_frac: usize,
     /// Per site: per stage (a, [(feature col, beta)], factor).
     site_stages: Vec<[StageModel; 3]>,
-    /// Per site: residual of its tier.
+    /// Per site: its tier and the within-path residual of that tier.
+    site_tier: Vec<String>,
     site_residual: Vec<usize>,
     residuals: Vec<Residual>,
+    /// D167 offsets per level (path, layout, view): tier -> key -> factor.
+    offsets: [HashMap<String, HashMap<String, f64>>; 3],
+}
+
+/// Path minus `/offload/show/<show>/<t0>/<t1>/` (sim_train work_model.path_layout); "" if shorter.
+pub fn path_layout(path: &str) -> &str {
+    path.match_indices('/')
+        .nth(5)
+        .map_or("", |(i, _)| &path[i + 1..])
+}
+
+/// The view part of a path (sim_train work_model.path_view); "" if the path is too short.
+pub fn path_view(path: &str) -> &str {
+    path.split('/').nth(8).unwrap_or("")
+}
+
+/// tier -> key -> factor from an offset table (`key` column = level name).
+fn read_offsets(p: &str, key: &str) -> Result<HashMap<String, HashMap<String, f64>>, String> {
+    let t = Table::read(Path::new(p))?;
+    let mut m: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    for r in 0..t.rows.len() {
+        let f = t.f64(r, "factor")?;
+        if !(f > 0.0 && f.is_finite()) {
+            return Err(format!("{p}: row {r}: factor {f} must be > 0"));
+        }
+        m.entry(t.str(r, "tier")?.to_string())
+            .or_default()
+            .insert(t.str(r, key)?.to_string(), f);
+    }
+    Ok(m)
 }
 
 /// Residual tier of a site (sim_train/data.py site_config_for_port): render backend, prefixed
@@ -217,7 +251,15 @@ impl WorkModel {
         let coef_p = param_str("work", slot, "coef")?;
         let feat_p = param_str("work", slot, "features")?;
         let fac_p = param_str("work", slot, "factor")?;
-        let res_p = param_str("work", slot, "residual")?;
+        if slot.params.contains_key("residual") {
+            return Err("work: 'residual' (pooled table) was removed (D167): use offset / offset_layout / offset_view + within".into());
+        }
+        let res_p = param_str("work", slot, "within")?;
+        let offsets = [
+            read_offsets(param_str("work", slot, "offset")?, "path")?,
+            read_offsets(param_str("work", slot, "offset_layout")?, "layout")?,
+            read_offsets(param_str("work", slot, "offset_view")?, "view")?,
+        ];
 
         let ft = Table::read(Path::new(feat_p))?;
         let pcol = ft.col("path")?;
@@ -301,6 +343,7 @@ impl WorkModel {
         let mut residuals = vec![];
         let mut site_stages = vec![];
         let mut site_residual = vec![];
+        let mut site_tier = vec![];
         for s in &setting.site {
             let backends = [
                 s.decode.clone(),
@@ -344,19 +387,33 @@ impl WorkModel {
                         ));
                     };
                     residuals.push(r);
-                    res_names.push(t);
+                    res_names.push(t.clone());
                     residuals.len() - 1
                 }
             };
             site_residual.push(i);
+            site_tier.push(t);
         }
         Ok(WorkModel {
             rows,
             seg_frac,
             site_stages,
+            site_tier,
             site_residual,
             residuals,
+            offsets,
         })
+    }
+
+    /// D167 work offset of `path` on `site`'s tier: path -> layout -> view -> 1.0.
+    fn offset(&self, path: &str, site: usize) -> f64 {
+        let t = &self.site_tier[site];
+        let keys = [path, path_layout(path), path_view(path)];
+        self.offsets
+            .iter()
+            .zip(keys)
+            .find_map(|(m, k)| m.get(t).and_then(|by| by.get(k)).copied())
+            .unwrap_or(1.0)
     }
 
     /// Per-stage mean work (ms) on `site`, before the residual.
@@ -650,7 +707,8 @@ impl Models {
                 let st = w.stages_ms(&req.path, site);
                 let mean: f64 = st.iter().sum();
                 let mut rng = seeds.keyed("work", req.idx);
-                let ratio = w.residuals[w.site_residual[site]].draw(&mut rng);
+                let ratio =
+                    w.offset(&req.path, site) * w.residuals[w.site_residual[site]].draw(&mut rng);
                 let frac = if mean > 0.0 {
                     st.map(|x| x / mean)
                 } else {
@@ -703,6 +761,18 @@ mod tests {
         assert_eq!(interp(0.25, &xs, &ys), 1.5);
         assert_eq!(interp(0.75, &xs, &ys), 3.0);
         assert_eq!(interp(2.0, &xs, &ys), 4.0);
+    }
+
+    #[test]
+    fn path_parts_follow_sim_train() {
+        let p = "/offload/show/f1.json/60/70/1280/720/race/landscape/4/race|race/driver|Sam";
+        assert_eq!(
+            path_layout(p),
+            "1280/720/race/landscape/4/race|race/driver|Sam"
+        );
+        assert_eq!(path_view(p), "race");
+        assert_eq!(path_layout("/p/a"), "");
+        assert_eq!(path_view("/p/a"), "");
     }
 
     #[test]
