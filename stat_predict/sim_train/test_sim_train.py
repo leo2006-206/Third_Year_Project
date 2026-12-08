@@ -550,6 +550,17 @@ class TestShowAssets(unittest.TestCase):
             self.assertEqual(d.loc[new_kind, "n_video"], 1)  # m_seg 200 kB; .af / png small
             self.assertEqual(len([f for f in files[new_kind] if f[2] == 0]), d.loc[new_kind, "n_small"] + 1)
 
+    def test_resp_rule_scales_by_seg_frac_and_ignores_driver_name(self):
+        from network_model import RespRule
+        base = "/offload/show/f1.json/{t0}/{t1}/1280/720/race/landscape/4/race|race/driver|{d}/track|track/drivers|{n}"
+        full = base.format(t0=0, t1=10, d="Sam", n="Rossi")
+        feat = pd.DataFrame({"seg_frac": [1.0, 0.4, 1.0], "n_video": [2, 2, 1]},
+                            index=[full, base.format(t0=80, t1=90, d="Sam", n="Alex"), base.format(t0=0, t1=10, d="Off", n="Alex")])
+        rule = RespRule({full: 4_000_000, base.format(t0=0, t1=10, d="Off", n="Smith"): 100_000}, feat)
+        self.assertEqual(rule.predict(base.format(t0=80, t1=90, d="Sam", n="Alex")), 1_600_000)  # kind, x seg_frac 0.4
+        self.assertEqual(rule.predict(base.format(t0=0, t1=10, d="Off", n="Alex")), 100_000)  # kind w/o driver name, not Sam's 4 MB
+        self.assertEqual(rule.predict("/offload/show/f1.json/0/10/1280/720/race/landscape/4/race|race/driver|X/track|off/drivers|Y"), 2_050_000)  # layout: median of the two
+
 
 class TestExportedModelArtifacts(unittest.TestCase):
     """Seam S4 contract tests on sim/model/ outputs once generated."""

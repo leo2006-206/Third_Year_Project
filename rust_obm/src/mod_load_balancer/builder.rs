@@ -141,6 +141,10 @@ pub struct PolicyConfig {
     pub cost_model: Option<CostPredictor>,
     /// Pre-loaded measured lookup table (`mct_lookup`).
     pub cost_lookup: Option<CostLookup>,
+    /// Start `(machine_factor, network_s)` of every site for `mct`, `mct_lookup`, `mct_const`, `aco`,
+    /// `aco_const`; None = the testbed rule (site name starts with "om" -> om prior, else rs).
+    /// `mct_const_flat` always uses [`FLAT_PRIOR`]. Scale sims with other site names set it (E5b, D183).
+    pub prior: Option<(f64, f64)>,
 }
 
 impl PolicyConfig {
@@ -152,7 +156,13 @@ impl PolicyConfig {
             const_work_s: CONST_WORK_S,
             cost_model: None,
             cost_lookup: None,
+            prior: None,
         }
+    }
+
+    pub fn with_prior(mut self, prior: Option<(f64, f64)>) -> Self {
+        self.prior = prior;
+        self
     }
 
     pub fn with_fallback(mut self, fallback: bool) -> Self {
@@ -333,7 +343,7 @@ pub fn build_policy_inner(sites: &[OffloadSite], config: PolicyConfig) -> Result
                 sites,
                 WorkPredictor::Model(predictor),
                 config.fallback,
-                None,
+                config.prior,
             )))
         }
         PolicyKind::MctLookup => {
@@ -350,7 +360,7 @@ pub fn build_policy_inner(sites: &[OffloadSite], config: PolicyConfig) -> Result
                     fallback_model,
                 },
                 false,
-                None,
+                config.prior,
             )))
         }
         PolicyKind::MctConst => {
@@ -359,7 +369,7 @@ pub fn build_policy_inner(sites: &[OffloadSite], config: PolicyConfig) -> Result
                 sites,
                 WorkPredictor::Constant(w),
                 false,
-                None,
+                config.prior,
             )))
         }
         PolicyKind::MctConstFlat => {
@@ -375,20 +385,22 @@ pub fn build_policy_inner(sites: &[OffloadSite], config: PolicyConfig) -> Result
             let predictor = config
                 .cost_model
                 .ok_or_else(|| "aco requires cost_model".to_string())?;
-            Ok(Policy::Aco(ACO::with_predictor(
+            Ok(Policy::Aco(ACO::with_predictor_prior(
                 sites,
                 WorkPredictor::Model(predictor),
                 config.fallback,
                 config.aco_seed,
+                config.prior,
             )))
         }
         PolicyKind::AcoConst => {
             let w = check_const_work(config.const_work_s)?;
-            Ok(Policy::Aco(ACO::with_predictor(
+            Ok(Policy::Aco(ACO::with_predictor_prior(
                 sites,
                 WorkPredictor::Constant(w),
                 false,
                 config.aco_seed,
+                config.prior,
             )))
         }
     }

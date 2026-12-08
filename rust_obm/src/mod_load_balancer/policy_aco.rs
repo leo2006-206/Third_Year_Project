@@ -49,11 +49,23 @@ struct AcoState {
 
 impl<P: PredictWork> ACO<P> {
     pub fn with_predictor(offloads: &[OffloadSite], predict: P, fallback: bool, seed: u64) -> Self {
+        Self::with_predictor_prior(offloads, predict, fallback, seed, None)
+    }
+
+    /// As `with_predictor`; `prior` Some((f, n)) starts every site there instead of the om / rs
+    /// name rule (`mct_workers`).
+    pub fn with_predictor_prior(
+        offloads: &[OffloadSite],
+        predict: P,
+        fallback: bool,
+        seed: u64,
+        prior: Option<(f64, f64)>,
+    ) -> Self {
         Self {
             predict,
             fallback,
             state: Mutex::new(AcoState {
-                sites: mct_workers(offloads, None),
+                sites: mct_workers(offloads, prior),
                 pheromone: HashMap::new(),
                 rng: fastrand::Rng::with_seed(seed),
             }),

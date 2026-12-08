@@ -254,8 +254,10 @@ fn dana_timeout(env_value: Option<String>) -> Duration {
 
 // One job to Dana and its whole response (headers + H.264) into memory: Dana is free as soon as it
 // has written it, and the slow send to the main server runs beside the next job.
-// Dana recycles itself after 10 requests when its own queue is empty; a job connected in that
-// instant gets a reset / closed socket before any response byte. Dana cannot have rendered it, so
+// Dana recycles itself after 3 handled requests (and after every PSC pair) when its own queue is
+// empty (OffloadSite_new.dn); this front sends Dana one job at a time, so that is every 3rd job even
+// while jobs wait here. A job connected in that instant gets a reset / closed socket before any
+// response byte. Dana cannot have rendered it, so
 // it is resent to the restarted Dana (a reply that broke after its first byte is an error)
 async fn fetch_from_dana(
     offload_path: &str,

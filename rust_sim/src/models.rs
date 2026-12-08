@@ -697,8 +697,9 @@ pub fn with_count(path: &str, token: &str) -> String {
 
 /// The [models.psc] slot.
 struct PscModel {
-    /// (kind, tier) -> work offset (psc_offset.csv); empty = 1.0 (fixed kind).
-    offsets: HashMap<(String, String), f64>,
+    /// (kind, tier, show) -> work offset (psc_offset.csv; show "" = the (kind, tier) row, D183 J-3);
+    /// empty = 1.0 (fixed kind).
+    offsets: HashMap<(String, String, String), f64>,
     /// Store key -> sub bytes (psc_sub_bytes.csv); fixed kind: `fixed_sub`.
     sub: HashMap<String, u64>,
     fixed_sub: Option<u64>,
@@ -706,6 +707,17 @@ struct PscModel {
 }
 
 impl PscModel {
+    /// Work offset of a PSC job: the (kind, tier, show) row, else the (kind, tier) row, else 1.0.
+    fn offset(&self, kind: &str, tier: &str, full: &str) -> f64 {
+        let show = full.split('/').nth(3).unwrap_or("");
+        let key = |s: &str| (kind.to_string(), tier.to_string(), s.to_string());
+        self.offsets
+            .get(&key(show))
+            .or_else(|| self.offsets.get(&key("")))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
     fn load(slot: &Slot, setting: &Setting) -> Result<Self, String> {
         match slot.kind.as_str() {
             "fixed" => Ok(PscModel {
@@ -718,13 +730,19 @@ impl PscModel {
                 let op = param_str("psc", slot, "offset")?;
                 let t = Table::read(Path::new(op))?;
                 let mut offsets = HashMap::new();
+                let has_show = t.col("show").is_ok();
                 for r in 0..t.rows.len() {
                     let f = t.f64(r, "factor")?;
                     if !(f > 0.0 && f.is_finite()) {
                         return Err(format!("{op}: row {r}: factor {f} must be > 0"));
                     }
+                    let show = if has_show { t.str(r, "show")? } else { "" };
                     offsets.insert(
-                        (t.str(r, "kind")?.to_string(), t.str(r, "tier")?.to_string()),
+                        (
+                            t.str(r, "kind")?.to_string(),
+                            t.str(r, "tier")?.to_string(),
+                            show.to_string(),
+                        ),
                         f,
                     );
                 }
@@ -732,7 +750,7 @@ impl PscModel {
                 for st in &setting.site {
                     let tr = tier(&st.decode, &st.render);
                     for k in ["pair", "rebuild"] {
-                        if !offsets.contains_key(&(k.to_string(), tr.clone())) {
+                        if !offsets.contains_key(&(k.to_string(), tr.clone(), String::new())) {
                             return Err(format!(
                                 "{op}: no {k} offset for tier '{tr}' (site '{}')",
                                 st.name
@@ -924,11 +942,7 @@ impl Models {
             let mean: f64 = st.iter().sum();
             let mut rng = seeds.keyed("work", key);
             let p = self.psc.as_ref().expect("check_psc first");
-            let off = p
-                .offsets
-                .get(&(job.kind.name().to_string(), w.site_tier[site].clone()))
-                .copied()
-                .unwrap_or(1.0);
+            let off = p.offset(job.kind.name(), &w.site_tier[site], full);
             let ratio = off * w.residuals[w.site_residual[site]].draw(&mut rng);
             d.times.work = from_ms(mean * ratio);
             d.stage_frac = if mean > 0.0 {
@@ -1159,6 +1173,25 @@ pub fn pushed_key(path: &str, issue: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psc_offset_prefers_show_row_then_kind_tier_then_one() {
+        let k = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let p = PscModel {
+            offsets: HashMap::from([
+                (k("rebuild", "gpu", ""), 0.9),
+                (k("rebuild", "gpu", "forecast.json"), 0.8),
+            ]),
+            sub: HashMap::new(),
+            fixed_sub: None,
+            sub_ratio: 1.0,
+        };
+        let fc = "/offload/show/forecast.json/0/10/1280/720/v/l/3/a|b";
+        let fo = "/offload/show/forest720.json/0/10/1280/720/v/l/3/a|b";
+        assert_eq!(p.offset("rebuild", "gpu", fc), 0.8);
+        assert_eq!(p.offset("rebuild", "gpu", fo), 0.9);
+        assert_eq!(p.offset("pair", "gpu", fc), 1.0);
+    }
 
     #[test]
     fn pushed_key_is_stable_and_apart_from_seq_keys() {

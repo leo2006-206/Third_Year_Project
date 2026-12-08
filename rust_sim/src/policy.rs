@@ -5,7 +5,8 @@
 //! server image bakes in, stat_predict/{coef,features,lookup}.csv, D154 Q17).
 //! Sites -> OffloadSite with the main server's name format ("id=<name>_..."), so MCT's om / rs
 //! priors (policy_mct.rs mct_workers: name starts with "om" -> om prior, else rs) apply as in
-//! the real runs.
+//! the real runs; setup `mct_prior = "flat"` starts every site at (1.0, 1.0 s) instead (sites not
+//! named like the testbed, E5b / D183).
 
 use crate::config::{Setting, Setup};
 use crate::des::Time;
@@ -190,6 +191,34 @@ pub fn policy_config(setup: &Setup) -> Result<(PolicyConfig, BTreeMap<String, St
             cfg = cfg.with_aco_seed(s as u64);
         }
         used.insert("aco_seed".into(), cfg.aco_seed.to_string());
+    }
+    // MCT / ACO start estimates (E5b, D183): "testbed" (default) = the real rule by site name
+    // (om* -> om prior, else rs), "flat" = (1.0, 1.0 s) for every site, for sites not named om / rs
+    if let Some(v) = setup.other.get("mct_prior") {
+        let s = v
+            .as_str()
+            .ok_or("setup: mct_prior must be a string (testbed | flat)")?;
+        let takes = matches!(
+            kind,
+            PolicyKind::Mct
+                | PolicyKind::MctLookup
+                | PolicyKind::MctConst
+                | PolicyKind::Aco
+                | PolicyKind::AcoConst
+        );
+        if !takes {
+            return Err(format!(
+                "setup: mct_prior does not apply to lb '{}'",
+                setup.lb
+            ));
+        }
+        let prior = match s {
+            "testbed" => None,
+            "flat" => Some(rust_obm::mod_load_balancer::FLAT_PRIOR),
+            o => return Err(format!("setup: mct_prior '{o}' (testbed | flat)")),
+        };
+        cfg = cfg.with_prior(prior);
+        used.insert("mct_prior".into(), s.to_string());
     }
     Ok((cfg, used))
 }
@@ -1037,5 +1066,34 @@ impl Router for PolicyRouter<'_> {
 
     fn take_notes(&mut self) -> Vec<(&'static str, usize, Value)> {
         std::mem::take(&mut self.notes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(extra: &str) -> Setup {
+        toml::from_str(&format!("lb = \"mct_const\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn mct_prior_flat_testbed_and_refusals() {
+        let (cfg, used) = policy_config(&setup("")).unwrap();
+        assert_eq!(cfg.prior, None); // default = the real name rule
+        assert!(!used.contains_key("mct_prior")); // resolved.toml unchanged when unset
+        let (cfg, used) = policy_config(&setup("mct_prior = \"flat\"")).unwrap();
+        assert_eq!(cfg.prior, Some(rust_obm::mod_load_balancer::FLAT_PRIOR));
+        assert_eq!(used["mct_prior"], "flat");
+        assert_eq!(
+            policy_config(&setup("mct_prior = \"testbed\""))
+                .unwrap()
+                .0
+                .prior,
+            None
+        );
+        assert!(policy_config(&setup("mct_prior = \"rtt\"")).is_err());
+        let rr: Setup = toml::from_str("lb = \"rr\"\nmct_prior = \"flat\"").unwrap();
+        assert!(policy_config(&rr).is_err());
     }
 }

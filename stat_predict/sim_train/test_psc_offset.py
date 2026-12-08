@@ -239,7 +239,8 @@ class TestPscPredictionAndOffsetFit(unittest.TestCase):
         obs = pd.DataFrame(rows)
         out = fit_psc_offsets(obs, min_cell_n=30)
 
-        self.assertEqual(list(out.columns), ["kind", "tier", "factor", "n", "source"])
+        self.assertEqual(list(out.columns), ["kind", "tier", "show", "factor", "n", "source"])
+        self.assertEqual(set(out["show"]), {""})  # no show column in obs -> no show rows
         idx = out.set_index(["kind", "tier"])
         # Thick cells fit directly
         self.assertEqual(idx.loc[("pair", "gpu"), "source"], "fit")
@@ -260,6 +261,17 @@ class TestPscPredictionAndOffsetFit(unittest.TestCase):
         self.assertEqual(idx.loc[("rebuild", "cpu"), "source"], "pooled")
         self.assertEqual(int(idx.loc[("rebuild", "cpu"), "n"]), 5)
         self.assertAlmostEqual(float(idx.loc[("rebuild", "cpu"), "factor"]), reb_pooled, places=9)
+
+    def test_fit_psc_offsets_adds_show_rows_with_enough_jobs(self):
+        rows = [{"kind": "rebuild", "tier": "gpu", "show": "forecast.json", "ratio": 0.8}] * 12
+        rows += [{"kind": "rebuild", "tier": "gpu", "show": "forest720.json", "ratio": 0.92}] * 30
+        rows += [{"kind": "rebuild", "tier": "gpu", "show": "spiders.json", "ratio": 2.0}] * 3
+        out = fit_psc_offsets(pd.DataFrame(rows), min_cell_n=30, min_show_n=10)
+        idx = out.set_index(["kind", "tier", "show"])
+        self.assertAlmostEqual(float(idx.loc[("rebuild", "gpu", "forecast.json"), "factor"]), 0.8)
+        self.assertEqual(idx.loc[("rebuild", "gpu", "forest720.json"), "source"], "show")
+        self.assertNotIn(("rebuild", "gpu", "spiders.json"), idx.index)  # n 3 < 10
+        self.assertEqual(idx.loc[("rebuild", "gpu", ""), "source"], "fit")  # 45 jobs pooled per (kind, tier)
 
     def test_discover_psc_runs_filters_strictly(self):
         with tempfile.TemporaryDirectory() as td:

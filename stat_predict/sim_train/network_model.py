@@ -203,11 +203,7 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
             resp_lists.setdefault(p, []).append(int(s))
 
     resp_med: dict[str, int] = {p: int(round(float(np.median(v)))) for p, v in resp_lists.items()}
-    kind_resp: dict[str, list[int]] = {}
-    for p, sz in resp_med.items():
-        kind_resp.setdefault(_path_kind(p), []).append(sz)
-    kind_resp_med = {k: int(round(float(np.median(v)))) for k, v in kind_resp.items()}
-    global_resp_med = int(round(float(np.median(list(resp_med.values()))))) if resp_med else 0
+    resp_rule = RespRule(resp_med, load_path_features())  # logged path without a measured 200 response (E7, D183)
 
     rows: list[dict] = []
     path_files: dict[str, list[tuple[int, str, int]]] = {}
@@ -223,7 +219,7 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
                 "small_bytes": sum(small),
                 "n_video": len(video),
                 "video_bytes": sum(video),
-                "resp_bytes": resp_med.get(p, kind_resp_med.get(_path_kind(p), global_resp_med)),
+                "resp_bytes": resp_med[p] if p in resp_med else resp_rule.predict(p),
                 "n_next": len(nxt[p]),
                 "next_bytes": sum(nxt[p].values()),
             }
@@ -233,6 +229,7 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
         rows,
         columns=["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes"],
     )
+    catalog_df.attrs["resp_measured"] = resp_med  # add_derived_paths' size rule learns from MEASURED sizes only
     return catalog_df, path_files, pd.DataFrame(reqs, columns=["rtt", "split", "n_miss", "n_hit", "video_MB", "asset_ms"])
 
 
@@ -379,22 +376,79 @@ def _layout_key(path: str) -> str:
     return "/".join(p[3:4] + p[6:10])
 
 
+def _kind_nodriver(path: str) -> str:
+    """[Honest] _path_kind without the highlighted driver name ('drivers|Rossi' -> 'drivers|*'): the dot on the track
+    map does not change the output bitrate, the driver PiP layer ('driver|Sam' vs 'driver|Off') does and stays."""
+    return re.sub(r"/drivers\|[^/]+", "/drivers|*", _path_kind(path))
+
+
+def load_path_features(path: Path | None = None) -> pd.DataFrame | None:
+    """[Dishonest I/O] stat_predict/features.csv (show-spec metadata per path: seg_frac, n_video), or None if absent."""
+    path = path or REPO_ROOT / "stat_predict" / "features.csv"
+    if not path.exists():
+        return None
+    return pd.read_csv(path, usecols=["path", "seg_frac", "n_video"]).set_index("path")
+
+
+class RespRule:
+    """[Honest] resp_bytes of a path with no measured response (E7, agy pair action A-4, D183): the output size scales
+    with the rendered segment length, so the rule works on rate = resp_bytes / seg_frac of the MEASURED paths and
+    returns rate x seg_frac of the asked path; rate = median over the first level that has the path's key:
+    kind -> kind without driver name -> (layout, n_video) -> layout -> show -> all. seg_frac / n_video come from the
+    show spec (features.csv); a path missing there counts as a full segment and skips the n_video level."""
+
+    def __init__(self, measured: dict[str, float], feat: pd.DataFrame | None):
+        self.feat = feat
+        levels: list[dict[str, list[float]]] = [{} for _ in range(5)]
+        rates = []
+        for p, b in measured.items():
+            r = b / self.seg_frac(p)
+            rates.append(r)
+            for lv, key in zip(levels, self._keys(p)):
+                if key is not None:
+                    lv.setdefault(key, []).append(r)
+        self.levels = [{k: float(np.median(v)) for k, v in lv.items()} for lv in levels]
+        self.all = float(np.median(rates)) if rates else 0.0
+
+    def seg_frac(self, p: str) -> float:
+        if self.feat is not None and p in self.feat.index:
+            return max(float(self.feat.at[p, "seg_frac"]), 0.05)
+        return 1.0
+
+    def _keys(self, p: str) -> list[str | None]:
+        nv = None
+        if self.feat is not None and p in self.feat.index:
+            nv = f"{_layout_key(p)}|nv={int(round(float(self.feat.at[p, 'n_video'])))}"
+        parts = p.split("/")
+        return [_path_kind(p), _kind_nodriver(p), nv, _layout_key(p), parts[3] if len(parts) > 3 else ""]
+
+    def predict(self, p: str) -> int:
+        rate = self.all
+        for lv, key in zip(self.levels, self._keys(p)):
+            if key is not None and key in lv:
+                rate = lv[key]
+                break
+        return int(round(rate * self.seg_frac(p)))
+
+
 def add_derived_paths(
     asset_paths_df: pd.DataFrame,
     asset_files: dict[str, list[tuple[int, str, int]]],
     catalogue: list[str],
     shows: ShowAssets,
+    resp_rule: RespRule | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[tuple[int, str, int]]]]:
     """[Honest given the resolver] Catalogue paths no site log has: file lists from the show spec (show_assets.py rules),
-    bytes from disk; n_dup = the kind's median (else all paths'), resp_bytes = kind -> layout -> show -> all median of the
-    observed paths. Rows get source = 'derived' (observed rows 'observed'). Called AFTER the fit: derived rows never fit."""
+    bytes from disk; n_dup = the kind's median (else all paths'), resp_bytes = RespRule (seg_frac-scaled rate, kind ->
+    kind w/o driver name -> (layout, n_video) -> layout -> show -> all; default: learnt from the observed rows' sizes).
+    Rows get source = 'derived' (observed rows 'observed'). Called AFTER the fit: derived rows never fit."""
     obs = asset_paths_df.assign(source="observed")
     have = set(obs["path"])
     kind = obs.groupby(obs["path"].map(_path_kind))
-    dup_kind, resp_kind = kind["n_dup"].median().to_dict(), kind["resp_bytes"].median().to_dict()
-    resp_layout = obs.groupby(obs["path"].map(_layout_key))["resp_bytes"].median().to_dict()
-    resp_show = obs.groupby(obs["path"].str.split("/").str[3])["resp_bytes"].median().to_dict()
-    dup_all, resp_all = float(obs["n_dup"].median()), float(obs["resp_bytes"].median())
+    dup_kind = kind["n_dup"].median().to_dict()
+    dup_all = float(obs["n_dup"].median())
+    if resp_rule is None:
+        resp_rule = RespRule(dict(zip(obs["path"], obs["resp_bytes"].astype(float))), load_path_features())
     rows, files = [], dict(asset_files)
     for p in catalogue:
         if p in have:
@@ -408,7 +462,7 @@ def add_derived_paths(
         small = [b for b in own_b.values() if b < SMALL_THRESHOLD_BYTES]
         video = [b for b in own_b.values() if b >= SMALL_THRESHOLD_BYTES]
         k = _path_kind(p)
-        resp = resp_kind.get(k, resp_layout.get(_layout_key(p), resp_show.get(p.split("/")[3], resp_all)))
+        resp = resp_rule.predict(p)
         rows.append(
             {
                 "path": p,
@@ -449,7 +503,8 @@ def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFram
     u_table = build_u_table(tr_net, legs_params["total_rtt"])
     # ticket 05: catalogue paths never logged get show-spec lists (after the fit: they never enter it)
     catalogue, shows = default_show_assets()
-    asset_paths_df, asset_files = add_derived_paths(asset_paths_df, asset_files, catalogue, shows)
+    resp_rule = RespRule(asset_paths_df.attrs["resp_measured"], load_path_features())
+    asset_paths_df, asset_files = add_derived_paths(asset_paths_df, asset_files, catalogue, shows, resp_rule)
 
     result = NetworkModelResult(
         asset_params=asset_params,

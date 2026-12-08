@@ -1,7 +1,7 @@
 PSC Pair / Rebuild Work Offset Fit Report (Ticket 08, D175 Q6)
 ========================================================================
 stat_root  : /home/leowong/SCC/Project/ThirdYearProject/stat
-model_dir  : /home/leowong/SCC/Project/ThirdYearProject/temp/wt/pscoff/sim/model
+model_dir  : /home/leowong/SCC/Project/ThirdYearProject/sim/model
 runs       : 26 (datasets=('sitefix', 'long3600'), label contains PSC11)
 min_cell_n : 30 (cells with n < 30 -> pooled median per kind)
 
@@ -46,6 +46,21 @@ pair     llvm     0.9733    93     fit  0.9213  1.0509   1.0828
 rebuild  cpu      0.8623    43     fit  0.7375  1.1060   1.0269
 rebuild  gpu      0.9078   472     fit  0.7639  0.9776   0.9621
 rebuild  llvm     0.9892   115     fit  0.9108  1.0713   1.1108
+  show row: pair     gpu    forecast.json            factor 0.9373 n 223 (D183 J-3)
+  show row: pair     gpu    forest720.json           factor 0.8366 n 34 (D183 J-3)
+  show row: pair     gpu    forest720_leaves.json    factor 0.9082 n 56 (D183 J-3)
+  show row: pair     llvm   forecast.json            factor 0.9706 n 62 (D183 J-3)
+  show row: pair     llvm   forest720.json           factor 0.9590 n 10 (D183 J-3)
+  show row: pair     llvm   forest720_leaves.json    factor 1.0131 n 21 (D183 J-3)
+  show row: rebuild  cpu    forecast.json            factor 0.7503 n 18 (D183 J-3)
+  show row: rebuild  cpu    forest720.json           factor 0.8766 n 11 (D183 J-3)
+  show row: rebuild  cpu    forest720_leaves.json    factor 1.0668 n 14 (D183 J-3)
+  show row: rebuild  gpu    forecast.json            factor 0.8005 n 187 (D183 J-3)
+  show row: rebuild  gpu    forest720.json           factor 0.9225 n 91 (D183 J-3)
+  show row: rebuild  gpu    forest720_leaves.json    factor 0.9402 n 194 (D183 J-3)
+  show row: rebuild  llvm   forecast.json            factor 0.9652 n 46 (D183 J-3)
+  show row: rebuild  llvm   forest720.json           factor 1.0022 n 21 (D183 J-3)
+  show row: rebuild  llvm   forest720_leaves.json    factor 0.9933 n 48 (D183 J-3)
 
 Pooled per kind (used for thin cells n < min_cell_n):
   pair     pooled: n= 406  median=0.9366  [p10=0.8636, p90=1.0182]

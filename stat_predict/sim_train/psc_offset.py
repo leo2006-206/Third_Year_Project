@@ -56,6 +56,8 @@ PSC_DATASETS: tuple[str, ...] = ("sitefix", "long3600")
 STANDARD_TIERS: tuple[str, ...] = ("cpu", "gpu", "llvm")
 PSC_KINDS: tuple[str, ...] = ("pair", "rebuild")
 MIN_CELL_N: int = 30
+# (kind, tier, show) rows need this many matched jobs (D183 J-3: forecast rebuild 0.80 vs forest 0.92-0.94)
+MIN_SHOW_N: int = 10
 
 # Main-log line patterns (rust_server/src/lib/lib_segment.rs & main_server.rs)
 _RE_CREATE = re.compile(
@@ -409,11 +411,15 @@ def fit_psc_offsets(
     obs_df: pd.DataFrame,
     min_cell_n: int = MIN_CELL_N,
     tiers: tuple[str, ...] = STANDARD_TIERS,
+    min_show_n: int = MIN_SHOW_N,
 ) -> pd.DataFrame:
     """[Honest] Fit per-(kind, tier) median(measured / predicted); thin cells (`n < min_cell_n`)
-    fall back to the pooled median for that `kind`.
+    fall back to the pooled median for that `kind`. With a `show` column in `obs_df`, also one
+    (kind, tier, show) row per cell with n >= min_show_n (source 'show'); the sim uses it before the
+    (kind, tier) row (show '' there). The rebuild cost differs by show (forecast composites light icons
+    on the cached sub), which one (kind, tier) factor cannot carry.
 
-    Output columns: `kind,tier,factor,n,source` (`source` in {'fit', 'pooled'}).
+    Output columns: `kind,tier,show,factor,n,source` (`source` in {'fit', 'pooled', 'show'}).
     """
     ok = obs_df[np.isfinite(obs_df["ratio"]) & (obs_df["ratio"] > 0)].copy()
     all_tiers = sorted(set(tiers) | set(ok["tier"].astype(str).unique()))
@@ -435,12 +441,20 @@ def fit_psc_offsets(
                 {
                     "kind": kind,
                     "tier": tier,
+                    "show": "",
                     "factor": factor,
                     "n": n,
                     "source": source,
                 }
             )
-    return pd.DataFrame(rows, columns=["kind", "tier", "factor", "n", "source"])
+            if "show" in tsub:
+                for show, g in sorted(tsub.groupby("show"), key=lambda kv: kv[0]):
+                    if len(g) >= min_show_n:
+                        rows.append(
+                            {"kind": kind, "tier": tier, "show": show, "factor": float(g["ratio"].median()),
+                             "n": int(len(g)), "source": "show"}
+                        )
+    return pd.DataFrame(rows, columns=["kind", "tier", "show", "factor", "n", "source"])
 
 
 # ==============================================================================
@@ -693,6 +707,9 @@ def format_report(
         f"{'kind':8s} {'tier':6s} {'factor':>8s} {'n':>5s} {'source':>7s} "
         f"{'p10':>7s} {'p90':>7s} {'nocoloc':>8s}"
     )
+    shows_df = offsets_df[offsets_df["show"] != ""] if "show" in offsets_df else offsets_df.iloc[0:0]
+    if "show" in offsets_df:  # the (kind, tier) rows; show rows are listed after the table
+        offsets_df = offsets_df[offsets_df["show"] == ""]
     for r in offsets_df.itertuples(index=False):
         sub = obs_df[(obs_df["kind"] == r.kind) & (obs_df["tier"] == r.tier)] if len(obs_df) else pd.DataFrame()
         if len(sub) > 0:
@@ -705,6 +722,8 @@ def format_report(
             f"{r.kind:8s} {r.tier:6s} {r.factor:8.4f} {r.n:5d} {r.source:>7s} "
             f"{p10:>7s} {p90:>7s} {nc:>8s}"
         )
+    for r in shows_df.itertuples(index=False):
+        lines.append(f"  show row: {r.kind:8s} {r.tier:6s} {r.show:24s} factor {r.factor:.4f} n {r.n} (D183 J-3)")
     lines.append("")
     lines.append("Pooled per kind (used for thin cells n < min_cell_n):")
     for kind in PSC_KINDS:
@@ -805,6 +824,7 @@ def run_psc_offset_fit(
     report_path: Path | None = None,
     features_csv: Path | None = None,
     min_cell_n: int = MIN_CELL_N,
+    train_only: bool = False,
 ) -> tuple[pd.DataFrame, str]:
     """[Dishonest I/O] End-to-end PSC offset fit, CSV export, and report generation."""
     wm, _ = load_exported_work_model(model_dir)
@@ -813,6 +833,8 @@ def run_psc_offset_fit(
     col_idx = {c: i for i, c in enumerate(feat_cols)}
 
     obs_df, run_stats, plain_df = collect_psc_observations(stat_root, wm, feat_map, col_idx)
+    if train_only:  # D168 honest validation: hold-out PSC runs never fit (D183 J-3)
+        obs_df = obs_df[obs_df["split"] == "train"].copy()
     offsets_df = fit_psc_offsets(obs_df, min_cell_n=min_cell_n)
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -873,6 +895,11 @@ def main() -> None:
         default=MIN_CELL_N,
         help=f"Minimum rows per (kind, tier) cell before pooling per kind (default: {MIN_CELL_N})",
     )
+    ap.add_argument(
+        "--train-only",
+        action="store_true",
+        help="fit on train runs only (meta.split == 'train'; for sim/model_trainonly, D168 / D183)",
+    )
     args = ap.parse_args()
 
     stat_root = args.stat_root.resolve() if args.stat_root else resolve_default_stat_root(REPO_ROOT)
@@ -883,6 +910,7 @@ def main() -> None:
         report_path=args.report.resolve(),
         features_csv=args.features_csv.resolve() if args.features_csv else None,
         min_cell_n=args.min_cell_n,
+        train_only=args.train_only,
     )
     print(report)
 
