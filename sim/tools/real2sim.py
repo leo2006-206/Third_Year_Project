@@ -55,6 +55,9 @@ def main():
             s = SITE_RE.match(line)
             if s:
                 sites.append(parse_site(*s.groups()))
+            elif line.startswith('Segment cache ON: bins'):  # v2 ticket 03 ('MB' = old label of MiB)
+                lo, hi, thr, pol = re.match(r'Segment cache ON: bins lower (\d+) Mi?B, upper (\d+) Mi?B, threshold ([0-9.]+) s, (\w+)', line).groups()
+                setup.update(bin_cache_lower_mib=int(lo), bin_cache_upper_mib=int(hi), bin_cache_threshold_s=float(thr), bin_cache_policy=pol)
             elif line.startswith('Segment cache ON:'):
                 mib, pol = re.match(r'Segment cache ON: (\d+) Mi?B, (\w+)', line).groups()
                 setup['segment_cache_mib'] = int(mib)
@@ -64,6 +67,9 @@ def main():
             elif re.match(r'(Coalescing|Prefetch|PSC) ON', line):
                 key = {'Coalescing': 'coalesce', 'Prefetch': 'prefetch', 'PSC': 'psc_mib'}[line.split()[0]]
                 setup[key] = 1
+                pm = re.match(r'Prefetch ON: window ([0-9.]+) s, hold ([0-9.]+) s', line)
+                if pm:  # v2 ticket 06 (OBM_PREFETCH_WINDOW_S / _HOLD_S)
+                    setup.update(prefetch_window_s=float(pm[1]), prefetch_hold_s=float(pm[2]))
     if not sites:
         sys.exit(f'no "Offload site:" lines in {main_log}')
     site_log = f"{base}_site_{sites[0]['name']}.log"

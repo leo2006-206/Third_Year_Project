@@ -12,7 +12,7 @@ import argparse, glob, os, sys
 import numpy as np, pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from trace_compare import read_sites, stats  # noqa: E402
+from trace_compare import NOSITE, read_sites, stats  # noqa: E402
 
 KEYS = ['mean', 'p50', 'p90', 'p99']
 
@@ -22,11 +22,12 @@ def agg(files, sites, sim):
     for f in files:
         d = pd.read_csv(f)
         t, p = stats(d, sites, sim)
-        t['wait'] = d[d.status == 200].wait_ms.mean()
+        # main wait of requests that went to the LB (followers wait for a leader, not the LB; v1: same rows)
+        t['wait'] = d[(d.status == 200) & ~d.worker.isin(('coalesce', 'prefetch'))].wait_ms.mean()
         t['hit'] = (d.worker == 'cache').mean()
         tots.append(t)
         pers.append(p)
-        ok = d[(d.status == 200) & (d.worker != 'cache')]
+        ok = d[(d.status == 200) & ~d.worker.isin(NOSITE)]
         picks.append(ok.worker.map(lambda w: sites[w][0]).value_counts(normalize=True))
     tot = pd.DataFrame(tots)
     per = {}

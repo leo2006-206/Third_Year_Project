@@ -7,7 +7,7 @@
 use crate::config::{LogLevel, Setting, Setup};
 use crate::csvio::field;
 use crate::des::{Time, to_ms};
-use crate::engine::{Job, Outcome, Trace};
+use crate::engine::{Job, JobKind, Outcome, Trace};
 use crate::seed::Seeds;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -37,6 +37,8 @@ pub struct RunFiles {
     pub csv: PathBuf,
     pub events: PathBuf,
     pub resolved: PathBuf,
+    /// Sidecar of prefetch renders (written only when prefetch is on, D175 Q2).
+    pub prefetch: PathBuf,
 }
 
 impl RunFiles {
@@ -46,6 +48,7 @@ impl RunFiles {
             csv: out.join(format!("{stem}.csv")),
             events: out.join(format!("{stem}.events.jsonl")),
             resolved: out.join(format!("{stem}.resolved.toml")),
+            prefetch: out.join(format!("{stem}.prefetch.csv")),
         }
     }
 }
@@ -54,7 +57,26 @@ fn r0(ms: f64) -> i64 {
     ms.round() as i64
 }
 
-/// Write the response CSV. Returns (n_200, n_504).
+/// Status of job j as its client sees it: Ok, or failed at `t` (cap / gateway timeout) -> 504.
+fn failure(job: &Job, o: &Outcome, timeout: Option<f64>, cap: Time) -> Option<(f64, &'static str)> {
+    if !o.finished {
+        return Some((to_ms(cap), "cap"));
+    }
+    match timeout {
+        // a pushed job has no client: only the cap fails it
+        Some(t) if job.kind == JobKind::Real && to_ms(o.done) - to_ms(job.arrive) > t => {
+            Some((to_ms(job.arrive) + t, "timeout"))
+        }
+        _ => None,
+    }
+}
+
+/// Write the response CSV: one row per seq request (`info`; jobs[..info.len()]), pushed jobs
+/// have no row. Followers (D175 Q2): worker coalesce / prefetch (by leader kind), timing
+/// columns 0, wait_ms = leader publish - arrive; a failed (504) leader gives its followers 502.
+/// `leader_col` adds the sim-only column leader_req at the end (runs with coalesce / prefetch;
+/// off = v1 columns byte-identical): leader's req_idx, 'p<issuing req>' for a prefetch leader.
+/// Returns (n_200, n_not_200).
 pub fn write_csv(
     path: &Path,
     setting: &Setting,
@@ -62,18 +84,27 @@ pub fn write_csv(
     info: &[ReqInfo],
     out: &[Outcome],
     cap: Time,
+    leader_col: bool,
 ) -> Result<(usize, usize), String> {
     let f = File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
     let timeout = setting.timeouts.client_ms.map(|ms| ms as f64);
     let (mut ok, mut bad) = (0, 0);
     let io = |e: std::io::Error| e.to_string();
-    writeln!(w, "{EXPERIMENT_COLS},{SIM_COLS}").map_err(io)?;
+    let extra = if leader_col { ",leader_req" } else { "" };
+    writeln!(w, "{EXPERIMENT_COLS},{SIM_COLS}{extra}").map_err(io)?;
+    assert!(jobs.len() >= info.len() && out.len() == jobs.len());
     for ((job, inf), o) in jobs.iter().zip(info).zip(out) {
         let arrive_ms = to_ms(job.arrive);
         let tail = to_ms(inf.ttfb_tail);
         let (mut status, mut error) = (200, String::new());
-        let mut latency = if o.finished {
+        let leader = job.leader.map(|l| (&jobs[l], &out[l]));
+        let leader_failed = leader.and_then(|(lj, lo)| failure(lj, lo, timeout, cap));
+        let mut latency = if let Some((t, _)) = leader_failed {
+            status = 502;
+            error = "leader".into();
+            (t - arrive_ms).max(0.0)
+        } else if o.finished {
             to_ms(o.done) - arrive_ms
         } else {
             status = 504;
@@ -81,6 +112,7 @@ pub fn write_csv(
             to_ms(cap) - arrive_ms
         };
         if let Some(t) = timeout
+            && status != 502
             && latency > t
         {
             status = 504;
@@ -92,14 +124,26 @@ pub fn write_csv(
         } else {
             bad += 1;
         }
-        let wait = if job.hit || job.site.is_none() {
+        let wait = if job.kind == JobKind::Follower {
+            if o.publish > 0 {
+                to_ms(o.publish.saturating_sub(job.arrive))
+            } else {
+                0.0
+            }
+        } else if job.hit || job.site.is_none() {
             0.0
         } else {
             to_ms(o.select.saturating_sub(job.arrive))
         };
         let (worker, site_name, host, net, queue, asset, work, body, u) = match job.site {
             None => (
-                if job.hit { "cache" } else { "" }.to_string(),
+                match (job.hit, leader.map(|(lj, _)| lj.kind)) {
+                    (true, _) => "cache",
+                    (false, Some(JobKind::Prefetch)) => "prefetch",
+                    (false, Some(_)) => "coalesce",
+                    (false, None) => "",
+                }
+                .to_string(),
                 String::new(),
                 String::new(),
                 0.0,
@@ -128,7 +172,7 @@ pub fn write_csv(
             }
         };
         let f = inf.stage_frac;
-        writeln!(
+        write!(
             w,
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4}",
             inf.idx,
@@ -165,9 +209,66 @@ pub fn write_csv(
             o.heat,
         )
         .map_err(io)?;
+        if leader_col {
+            let l = match leader {
+                Some((lj, _)) if lj.kind == JobKind::Prefetch => format!(",p{}", lj.idx),
+                Some((lj, _)) => format!(",{}", lj.idx),
+                None => ",".into(),
+            };
+            w.write_all(l.as_bytes()).map_err(io)?;
+        }
+        writeln!(w).map_err(io)?;
     }
     w.flush().map_err(io)?;
     Ok((ok, bad))
+}
+
+/// One prefetch render (sidecar <lb>_<features>_<seed>.prefetch.csv, D175 Q2 / story 10).
+/// Times in ms from the run start; `site` = setting site name; `outcome` e.g. read / expired / failed.
+#[derive(Debug, Clone, Default)]
+pub struct PrefetchRow {
+    pub target: String,
+    /// req_idx of the request whose arrival triggered it.
+    pub trigger: u64,
+    pub issue_ms: f64,
+    pub select_ms: f64,
+    pub site: String,
+    pub queue_ms: f64,
+    pub asset_ms: f64,
+    pub work_ms: f64,
+    pub publish_ms: f64,
+    /// Real requests that got this render (joined in flight or during the hold).
+    pub readers: u32,
+    pub outcome: String,
+}
+
+pub const PREFETCH_COLS: &str =
+    "target,trigger,issue_ms,select_ms,site,queue_ms,asset_ms,work_ms,publish_ms,readers,outcome";
+
+pub fn write_prefetch_csv(path: &Path, rows: &[PrefetchRow]) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    let io = |e: std::io::Error| e.to_string();
+    writeln!(w, "{PREFETCH_COLS}").map_err(io)?;
+    for r in rows {
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{},{},{},{},{}",
+            field(&r.target),
+            r.trigger,
+            r0(r.issue_ms),
+            r0(r.select_ms),
+            field(&r.site),
+            r0(r.queue_ms),
+            r0(r.asset_ms),
+            r0(r.work_ms),
+            r0(r.publish_ms),
+            r.readers,
+            field(&r.outcome),
+        )
+        .map_err(io)?;
+    }
+    w.flush().map_err(io)
 }
 
 /// JSON Lines event log with a header line; buffered batch writes (bounded memory).
@@ -175,7 +276,6 @@ pub struct EventLog {
     level: LogLevel,
     w: Option<BufWriter<File>>,
     names: Vec<String>,
-    idx: Vec<u64>,
     err: Option<String>,
 }
 
@@ -185,7 +285,6 @@ impl EventLog {
         level: LogLevel,
         header: serde_json::Value,
         site_names: Vec<String>,
-        idx: Vec<u64>,
     ) -> Result<Self, String> {
         let w = if level == LogLevel::Off {
             None
@@ -200,7 +299,6 @@ impl EventLog {
             level,
             w,
             names: site_names,
-            idx,
             err: None,
         })
     }
@@ -231,7 +329,10 @@ impl EventLog {
         };
         v.insert("t_us".into(), t.t.into());
         v.insert("ev".into(), t.event.into());
-        v.insert("req".into(), self.idx[t.job].into());
+        v.insert("req".into(), t.req.into());
+        if t.kind != JobKind::Real {
+            v.insert("kind".into(), t.kind.name().into());
+        }
         v.insert("site".into(), t.site.map(|s| self.names[s].clone()).into());
         v.insert("qlen".into(), t.queue_len.into());
         self.line(serde_json::Value::Object(v));
@@ -243,7 +344,7 @@ impl EventLog {
             return;
         }
         for (j, o) in jobs.iter().zip(out) {
-            let v = serde_json::json!({
+            let mut v = serde_json::json!({
                 "ev": "request",
                 "req": j.idx,
                 "site": j.site.map(|s| self.names[s].clone()),
@@ -258,6 +359,10 @@ impl EventLog {
                 "k_eff": o.k_eff(),
                 "heat": o.heat,
             });
+            if j.kind != JobKind::Real {
+                v["kind"] = j.kind.name().into();
+                v["leader"] = j.leader.into();
+            }
             self.line(v);
         }
     }
@@ -295,4 +400,153 @@ pub struct Resolved<'a> {
 pub fn write_resolved(path: &Path, r: &Resolved) -> Result<(), String> {
     let text = toml::to_string(r).map_err(|e| format!("resolved.toml: {e}"))?;
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::des::MS;
+
+    fn setting(client_ms: Option<u64>) -> Setting {
+        let t = client_ms.map_or(String::new(), |c| format!("[timeouts]\nclient_ms = {c}\n"));
+        toml::from_str(&format!(
+            "name = \"t\"\n{t}[[site]]\nname = \"s1\"\nhost = \"h\"\nrtt_ms = 10.0\ndecode = \"gpu\"\nrender = \"gpu\"\nencode = \"cpu\"\ncpus = 4\nmachine = \"om\"\n"
+        ))
+        .unwrap()
+    }
+
+    fn info(idx: u64) -> ReqInfo {
+        ReqInfo {
+            idx,
+            sched_ms: 0.0,
+            lag_ms: 0.0,
+            path: "/p".into(),
+            size_bytes: 0,
+            stage_frac: [0.0; 3],
+            ttfb_tail: 0,
+        }
+    }
+
+    fn done(t_ms: u64) -> Outcome {
+        Outcome {
+            done: t_ms * MS,
+            finished: true,
+            ..Default::default()
+        }
+    }
+
+    /// Rows of a run: 0 = real leader on s1 (done at `leader_done`), 1 = its follower (arrive 100,
+    /// released at leader + 4), 2 = follower of a pushed prefetch (job 3, idx 7, done 300).
+    fn rows(client_ms: Option<u64>, leader_done: u64, leader_col: bool) -> Vec<Vec<String>> {
+        let jobs = vec![
+            Job {
+                site: Some(0),
+                ..Job::real(0, 0)
+            },
+            Job {
+                kind: JobKind::Follower,
+                leader: Some(0),
+                ..Job::real(1, 100 * MS)
+            },
+            Job {
+                kind: JobKind::Follower,
+                leader: Some(3),
+                ..Job::real(2, 200 * MS)
+            },
+            Job {
+                kind: JobKind::Prefetch,
+                site: Some(0),
+                ..Job::real(7, 0)
+            },
+        ];
+        let out = vec![
+            done(leader_done),
+            Outcome {
+                publish: leader_done * MS,
+                ..done(leader_done + 4)
+            },
+            Outcome {
+                publish: 300 * MS,
+                ..done(304)
+            },
+            done(300),
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "rust_sim_out_{}_{leader_done}_{leader_col}_{client_ms:?}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.csv");
+        let infos = [info(0), info(1), info(2)];
+        write_csv(
+            &p,
+            &setting(client_ms),
+            &jobs,
+            &infos,
+            &out,
+            10_000 * MS,
+            leader_col,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        text.lines()
+            .map(|l| l.split(',').map(String::from).collect())
+            .collect()
+    }
+
+    fn col(r: &[Vec<String>], name: &str) -> Vec<String> {
+        let i = r[0].iter().position(|c| c == name).unwrap();
+        r[1..].iter().map(|row| row[i].clone()).collect()
+    }
+
+    #[test]
+    fn follower_rows_like_real_with_leader_column() {
+        let r = rows(None, 1000, true);
+        assert_eq!(r.len(), 4, "pushed job has no row");
+        assert_eq!(r[0].last().unwrap(), "leader_req");
+        assert_eq!(col(&r, "worker"), ["s1", "coalesce", "prefetch"]);
+        assert_eq!(col(&r, "status"), ["200", "200", "200"]);
+        assert_eq!(col(&r, "latency_ms"), ["1000", "904", "104"]);
+        assert_eq!(col(&r, "wait_ms")[1..], ["900", "100"]);
+        assert_eq!(col(&r, "work_ms")[1..], ["0", "0"]);
+        assert_eq!(col(&r, "leader_req"), ["", "0", "p7"]);
+    }
+
+    #[test]
+    fn failed_leader_gives_followers_502() {
+        // gateway timeout 500 ms: leader (done 1000) -> 504 at 500; its follower -> 502 at 500 - 100
+        let r = rows(Some(500), 1000, true);
+        assert_eq!(col(&r, "status"), ["504", "502", "200"]);
+        assert_eq!(col(&r, "error"), ["timeout", "leader", ""]);
+        assert_eq!(col(&r, "latency_ms")[..2], ["500", "400"]);
+    }
+
+    #[test]
+    fn v1_columns_unchanged_without_followers() {
+        let r = rows(None, 1000, false);
+        assert_eq!(r[0].join(","), format!("{EXPERIMENT_COLS},{SIM_COLS}"));
+        assert_eq!(r[1].len(), r[0].len());
+    }
+
+    #[test]
+    fn prefetch_sidecar_columns() {
+        let dir = std::env::temp_dir().join(format!("rust_sim_pf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.prefetch.csv");
+        let row = PrefetchRow {
+            target: "/p,q".into(),
+            trigger: 3,
+            readers: 2,
+            outcome: "read".into(),
+            publish_ms: 12.4,
+            ..Default::default()
+        };
+        write_prefetch_csv(&p, &[row]).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = t.lines();
+        assert_eq!(l.next().unwrap(), PREFETCH_COLS);
+        assert_eq!(l.next().unwrap(), "\"/p,q\",3,0,0,,0,0,0,12,2,read");
+    }
 }

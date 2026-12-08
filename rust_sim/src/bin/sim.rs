@@ -8,10 +8,10 @@
 use rust_sim::cli::{cap, engine_hosts, engine_sites, parse_args, parse_log_level, parse_seed};
 use rust_sim::config::{Setting, Setup, read_toml};
 use rust_sim::des::{MS, from_ms};
-use rust_sim::engine::{Engine, Job, JobTimes};
+use rust_sim::engine::{Engine, Job};
 use rust_sim::models::Models;
 use rust_sim::output::{
-    EventLog, ReqInfo, Resolved, RunFiles, seeds_map, write_csv, write_resolved,
+    EventLog, ReqInfo, Resolved, RunFiles, seeds_map, write_csv, write_prefetch_csv, write_resolved,
 };
 use rust_sim::policy::{Caches, PolicyRouter};
 use rust_sim::seed::Seeds;
@@ -40,7 +40,7 @@ fn run() -> Result<(), String> {
     }
     let models = Models::new(&setting)?;
     let (lb, lb_inputs) = PolicyRouter::build(&setup, &setting)?;
-    let caches = Caches::from_setup(&setup, setting.site.len())?;
+    let caches = Caches::from_setup(&setup, &setting)?;
     if !caches.asset.is_empty() {
         models.check_asset_cache()?;
     }
@@ -52,13 +52,7 @@ fn run() -> Result<(), String> {
     let seeds = Seeds::new(seed);
     let jobs: Vec<Job> = reqs
         .iter()
-        .map(|r| Job {
-            idx: r.idx,
-            arrive: from_ms(r.t_ms),
-            hit: false,
-            site: None,
-            times: JobTimes::default(),
-        })
+        .map(|r| Job::real(r.idx, from_ms(r.t_ms)))
         .collect();
     let last = jobs.iter().map(|j| j.arrive).max().unwrap_or(0);
     let cap = cap(&setting);
@@ -76,10 +70,10 @@ fn run() -> Result<(), String> {
         "lb_inputs": lb_inputs,
     });
     let names = setting.site.iter().map(|s| s.name.clone()).collect();
-    let idx = jobs.iter().map(|j| j.idx).collect();
-    let mut log = EventLog::open(&files.events, setting.log_level, header, names, idx)?;
+    let mut log = EventLog::open(&files.events, setting.log_level, header, names)?;
 
-    let mut router = PolicyRouter::new(lb, &models, &seeds, &reqs, caches);
+    let mut router =
+        PolicyRouter::new(lb, &models, &seeds, &reqs, caches).with_features(&setup, &setting)?;
     let (coloc, busy) = models.site_coloc(&setting)?;
     let hosts = engine_hosts(&setting, busy.as_ref())?;
     let engine = Engine::new(engine_sites(&setting, &coloc), hosts, jobs);
@@ -99,18 +93,34 @@ fn run() -> Result<(), String> {
             ttfb_tail: 0,
         })
         .collect();
-    let (ok, bad) = write_csv(&files.csv, &setting, &jobs, &info, &out, cap)?;
+    if router.prefetch.is_some() {
+        router.finish_prefetch_rows();
+        write_prefetch_csv(&files.prefetch, &router.prefetch_rows)?;
+    }
+    let (ok, bad) = write_csv(
+        &files.csv,
+        &setting,
+        &jobs,
+        &info,
+        &out,
+        cap,
+        setup.coalesce != 0 || setup.prefetch != 0,
+    )?;
 
     let mut run = BTreeMap::new();
     run.insert("bin".into(), "sim".into());
     run.insert("seq".into(), seq_path.display().to_string());
     run.insert("setup_file".into(), setup_path.display().to_string());
     run.insert("setting_file".into(), setting_path.display().to_string());
-    run.insert("requests".into(), jobs.len().to_string());
+    run.insert("requests".into(), reqs.len().to_string());
+    if jobs.len() > reqs.len() {
+        // v1 runs push nothing: the key stays absent, their resolved.toml unchanged
+        run.insert("pushed_jobs".into(), (jobs.len() - reqs.len()).to_string());
+    }
     run.insert("status_200".into(), ok.to_string());
     run.insert("status_504".into(), bad.to_string());
     run.insert("last_arrival_ms".into(), (last / MS).to_string());
-    for (k, v) in router.caches.summary() {
+    for (k, v) in router.summary() {
         run.insert(k, v);
     }
     for (k, v) in lb_inputs {

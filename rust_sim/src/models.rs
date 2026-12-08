@@ -841,6 +841,15 @@ impl Models {
         Ok((v, busy.map(|(_, m)| m.clone())))
     }
 
+    /// The loaded tables know `path` (a pushed render of an unknown path would invent times).
+    pub fn knows(&self, path: &str) -> bool {
+        let in_work = match &self.work {
+            WorkKind::Sampled(w) => w.rows.contains_key(path),
+            WorkKind::Fixed(_) => true,
+        };
+        in_work && self.paths.as_ref().is_none_or(|p| p.contains_key(path))
+    }
+
     /// Every seq path must be known to the loaded tables (else the sim would invent times).
     pub fn check_paths(&self, reqs: &[SeqReq]) -> Result<(), String> {
         let mut missing: Vec<&str> = vec![];
@@ -867,16 +876,22 @@ impl Models {
 
     /// Times of request `req` on site `site` (keyed draws: same request -> same draws).
     pub fn draw(&self, req: &SeqReq, site: usize, seeds: &Seeds) -> Drawn {
+        self.draw_keyed(&req.path, req.idx, site, seeds)
+    }
+
+    /// Times of a render of `path` on `site` with draw key `key` (seq jobs: req_idx; pushed jobs:
+    /// [`pushed_key`]).
+    pub fn draw_keyed(&self, path: &str, key: u64, site: usize, seeds: &Seeds) -> Drawn {
         let rtt = self.rtt[site];
-        let pa = self.paths.as_ref().map(|p| p[&req.path]);
+        let pa = self.paths.as_ref().map(|p| p[path]);
         let (work, stage_frac) = match &self.work {
             WorkKind::Fixed(ms) => (*ms, [0.0; 3]),
             WorkKind::Sampled(w) => {
-                let st = w.stages_ms(&req.path, site);
+                let st = w.stages_ms(path, site);
                 let mean: f64 = st.iter().sum();
-                let mut rng = seeds.keyed("work", req.idx);
+                let mut rng = seeds.keyed("work", key);
                 let ratio =
-                    w.offset(&req.path, site) * w.residuals[w.site_residual[site]].draw(&mut rng);
+                    w.offset(path, site) * w.residuals[w.site_residual[site]].draw(&mut rng);
                 let frac = if mean > 0.0 {
                     st.map(|x| x / mean)
                 } else {
@@ -904,7 +919,7 @@ impl Models {
         };
         let u = match &self.u {
             UKind::Fixed(ms) => *ms,
-            UKind::Table(t) => t.at(rtt, uniform(&mut seeds.keyed("u", req.idx))),
+            UKind::Table(t) => t.at(rtt, uniform(&mut seeds.keyed("u", key))),
         };
         Drawn {
             times: JobTimes {
@@ -920,9 +935,29 @@ impl Models {
     }
 }
 
+/// Draw key of a pushed job (D175 Q4): FNV-1a of (target path, issue idx) with the top bit set,
+/// so it never equals a seq req_idx (< 2^63) and the same push gets the same draws in every run.
+pub fn pushed_key(path: &str, issue: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_bytes().iter().chain(&issue.to_le_bytes()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | (1 << 63)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pushed_key_is_stable_and_apart_from_seq_keys() {
+        let k = pushed_key("/p/a", 7);
+        assert_eq!(k, pushed_key("/p/a", 7));
+        assert_ne!(k, pushed_key("/p/a", 8));
+        assert_ne!(k, pushed_key("/p/b", 7));
+        assert!(k >= 1 << 63);
+    }
 
     #[test]
     fn interp_clamps_and_is_linear() {

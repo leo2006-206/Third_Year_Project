@@ -113,6 +113,7 @@ pub fn read_trace(path: &Path, setting: &Setting) -> Result<TraceInput, String> 
             hit: site.is_none(),
             site,
             times,
+            ..Default::default()
         });
         out.info.push(ReqInfo {
             idx,

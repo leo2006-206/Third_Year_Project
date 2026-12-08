@@ -30,13 +30,17 @@ def read_sites(setting_path):
     return sites
 
 
+# rows served without a site: cache hits, followers of a real leader / of a prefetch (v2 tickets 05 / 06)
+NOSITE = ('cache', 'coalesce', 'prefetch')
+
+
 def q_len(arr, start, span):
     """time-average number waiting: sum of waits / span"""
     return float(np.sum(np.maximum(start - arr, 0)) / span) if span > 0 else 0.0
 
 
 def stats(df, sites, sim):
-    d = df[(df.status == 200) & (df.worker != 'cache')].copy()
+    d = df[(df.status == 200) & ~df.worker.isin(NOSITE)].copy()
     d['site'] = d.worker.map(lambda w: sites[w][0])
     d['d'] = d.worker.map(lambda w: sites[w][1])
     d['u'] = np.maximum(d.net_ms - (LEG_REQ + LEG_HEAD) * d.d, 0)

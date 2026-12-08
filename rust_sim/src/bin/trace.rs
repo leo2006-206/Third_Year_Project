@@ -27,7 +27,7 @@ fn run() -> Result<(), String> {
     let (run_path, out_dir) = (PathBuf::from(&m["run"]), PathBuf::from(&m["out"]));
     let seed = parse_seed(&m["seed"])?;
     let setup: Setup = read_toml(&setup_path)?;
-    setup.check_supported()?;
+    setup.check_trace_supported()?;
     let mut setting: Setting = read_toml(&setting_path)?;
     setting.validate()?;
     if let Some(l) = parse_log_level(m.get("log-level"))? {
@@ -78,15 +78,14 @@ fn run() -> Result<(), String> {
         "run": run_path.display().to_string(),
     });
     let names = setting.site.iter().map(|s| s.name.clone()).collect();
-    let idx = input.jobs.iter().map(|j| j.idx).collect();
-    let mut log = EventLog::open(&files.events, setting.log_level, header, names, idx)?;
+    let mut log = EventLog::open(&files.events, setting.log_level, header, names)?;
 
     let last = last_arrival(&input.jobs);
     let engine = Engine::new(sites, hosts, input.jobs);
     let (jobs, out) = engine.run(&mut Forced, cap, |t| log.event(t));
     log.requests(&jobs, &out);
     log.close()?;
-    let (ok, bad) = write_csv(&files.csv, &setting, &jobs, &input.info, &out, cap)?;
+    let (ok, bad) = write_csv(&files.csv, &setting, &jobs, &input.info, &out, cap, false)?;
 
     let mut run = BTreeMap::new();
     run.insert("bin".into(), "trace".into());

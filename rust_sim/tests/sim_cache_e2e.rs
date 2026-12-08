@@ -3,6 +3,7 @@
 //! segment hit = served at main (~4 ms, no LB call), a miss is added after its body is at main;
 //! asset cache = per site, per resource file: hits cost `hit_file_ms`, only missed files pay the
 //! network fetch, missed files are added. Both use rust_obm's CacheIndex (= PolicyCache policy).
+//! Bin caches (v2 ticket 03): rust_obm BinIndex, bin picked at add by BinCache::cost_s(fb, site config).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,6 +57,7 @@ struct Run {
     ok: bool,
     stderr: String,
     csv: String,
+    resolved: String,
 }
 
 fn run(d: &Path, features: &str, extra: &str, setting: &str, seq: &[(u32, &str)]) -> Run {
@@ -84,6 +86,8 @@ fn run(d: &Path, features: &str, extra: &str, setting: &str, seq: &[(u32, &str)]
         ok: o.status.success(),
         stderr: String::from_utf8_lossy(&o.stderr).into(),
         csv: std::fs::read_to_string(out.join(format!("rr_{features}_1.csv"))).unwrap_or_default(),
+        resolved: std::fs::read_to_string(out.join(format!("rr_{features}_1.resolved.toml")))
+            .unwrap_or_default(),
     }
 }
 
@@ -190,4 +194,79 @@ fn asset_cache_needs_the_file_list() {
     let r = run(&d, "Alfu", ASSET, &st, &[(0, "/a")]);
     assert!(!r.ok);
     assert!(r.stderr.contains("files"), "{}", r.stderr);
+}
+
+/// Bins with lower 1 MiB / upper 2 MiB, gpu site. Cost = (work / 1.0 + asset) / 1000 s (BinCache::cost_s):
+/// /a = (100 + 99) ms = 0.199 s, /b = (100 + 4 + 25 + 25) ms = 0.154 s.
+fn bins(threshold_s: f64) -> String {
+    format!(
+        "bin_cache_lower_mib = 1\nbin_cache_upper_mib = 2\nbin_cache_threshold_s = {threshold_s}\nbin_cache_policy = \"lru\"\n"
+    )
+}
+
+fn resolved_val(r: &str, key: &str) -> String {
+    r.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key} = ")))
+        .unwrap_or_else(|| panic!("{key} not in resolved.toml"))
+        .trim_matches('"')
+        .to_string()
+}
+
+#[test]
+fn bin_cost_decides_the_bin() {
+    let d = dir("bin_split");
+    files(&d);
+    // threshold 0.18 s: /a (0.199) -> upper (2 MB fits 2 MiB), /b (0.154) -> lower (1 MB fits 1 MiB)
+    let r = run(
+        &d,
+        "B018lru",
+        &bins(0.18),
+        &setting(&d, 0.0),
+        &[(0, "/a"), (1000, "/b"), (2000, "/a"), (3000, "/b")],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(col(&r.csv, "worker"), ["s1", "s1", "cache", "cache"]);
+    assert_eq!(col(&r.csv, "latency_ms")[2..], ["4", "4"]);
+    for (k, v) in [
+        ("segment_adds_lower", "1"),
+        ("segment_adds_upper", "1"),
+        ("segment_hits_lower", "1"),
+        ("segment_hits_upper", "1"),
+        ("segment_hits", "2"),
+    ] {
+        assert_eq!(resolved_val(&r.resolved, k), v, "{k}");
+    }
+}
+
+#[test]
+fn bin_too_small_for_its_segment_never_caches_it() {
+    let d = dir("bin_low");
+    files(&d);
+    // threshold 0.25 s: both go to the 1 MiB lower bin; /a = 2 MB is bigger than it -> never cached
+    let r = run(
+        &d,
+        "B025lru",
+        &bins(0.25),
+        &setting(&d, 0.0),
+        &[(0, "/a"), (1000, "/b"), (2000, "/a"), (3000, "/b")],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(col(&r.csv, "worker"), ["s1", "s1", "s1", "cache"]);
+    assert_eq!(resolved_val(&r.resolved, "segment_adds_lower"), "1");
+    assert_eq!(resolved_val(&r.resolved, "segment_adds_upper"), "0");
+}
+
+#[test]
+fn single_and_bin_segment_cache_together_are_refused() {
+    let d = dir("bin_and_single");
+    files(&d);
+    let r = run(
+        &d,
+        "x",
+        &format!("{SEG}{}", bins(0.18)),
+        &setting(&d, 0.0),
+        &[(0, "/a")],
+    );
+    assert!(!r.ok);
+    assert!(r.stderr.contains("same cache"), "{}", r.stderr);
 }

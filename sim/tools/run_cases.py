@@ -68,7 +68,7 @@ def main():
 
         with ThreadPoolExecutor(a.jobs) as ex:
             list(ex.map(one, range(1, a.seeds + 1)))
-        cases.append(f'{tag} | {rg} | {d}/{lbf}_*.csv | {trace_setting}')
+        cases.append(f'{tag} | {rg} | {d}/{lbf}_*[0-9].csv | {trace_setting}')
         print(f'{tag}: {len(real)} real, {a.seeds} seeds -> {d}', file=sys.stderr)
     cf = os.path.join(a.out_dir, 'cases.txt')
     open(cf, 'w').write('\n'.join(cases) + '\n')

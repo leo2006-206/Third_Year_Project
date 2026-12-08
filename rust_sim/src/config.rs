@@ -27,6 +27,12 @@ pub struct Setup {
     pub bin_cache_lower_mib: u64,
     #[serde(default)]
     pub bin_cache_upper_mib: u64,
+    /// OBM_BIN_CACHE_THRESHOLD_S (real default 6.0).
+    #[serde(default)]
+    pub bin_cache_threshold_s: Option<f64>,
+    /// OBM_BIN_CACHE_POLICY lru | lfu (real default lru).
+    #[serde(default)]
+    pub bin_cache_policy: Option<String>,
     #[serde(default)]
     pub coalesce: u8,
     #[serde(default)]
@@ -45,27 +51,33 @@ fn default_features() -> String {
 }
 
 impl Setup {
-    /// v1 refuses features it does not simulate (story 9): a run never silently simulates
-    /// something else.
+    /// Trace replays measured rows: request-sharing features (coalesce / prefetch / psc) have no
+    /// site row to replay, so the trace binary refuses them (and everything `sim` refuses).
+    pub fn check_trace_supported(&self) -> Result<(), String> {
+        if self.coalesce != 0 {
+            return Err(
+                "setup asks for coalesce: the trace binary replays site rows only (use sim)".into(),
+            );
+        }
+        self.check_supported()
+    }
+
+    /// The sim refuses features it does not simulate yet (story 9): a run never silently
+    /// simulates something else.
     pub fn check_supported(&self) -> Result<(), String> {
         let mut bad = vec![];
-        if self.coalesce != 0 {
-            bad.push("coalesce");
-        }
-        if self.prefetch != 0 {
-            bad.push("prefetch");
-        }
         if self.psc_mib != 0 {
             bad.push("psc");
         }
-        if self.bin_cache_lower_mib + self.bin_cache_upper_mib != 0 {
-            bad.push("bin cache");
+        if self.segment_cache_mib > 0 && self.bin_cache_lower_mib + self.bin_cache_upper_mib > 0 {
+            // real lib_main_state.rs refuses both too: they are the same cache (SegmentCache enum)
+            return Err("setup sets segment_cache_mib and bin_cache_*_mib: they are the same cache, pick one".into());
         }
         if bad.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "setup asks for unsupported feature(s): {} (rust_sim v1 supports LB policies + Slfu / Alfu caches only)",
+                "setup asks for unsupported feature(s): {} (rust_sim supports LB policies, Slfu / Alfu / bin caches, coalesce, prefetch)",
                 bad.join(", ")
             ))
         }

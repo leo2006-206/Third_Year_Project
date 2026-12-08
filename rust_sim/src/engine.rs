@@ -16,6 +16,12 @@
 //! parked requests wait FIFO and the head is retried after every complete(). complete() is
 //! called after the whole body (lib_segment.rs: finish after the body is read), with the
 //! feedback the real server parses from the head (send -> head ms minus queue + asset + work).
+//! Dynamic jobs (v2 ticket 04, D175 Q4): the job table grows during the run. A router may push
+//! jobs (prefetch / PSC renders) from any callback; the engine drains them after the callback
+//! (`Router::take_new_jobs`), in order, at index = table length (the router predicts it, the engine
+//! checks). Pushed jobs select / park / co-locate / heat exactly like seq jobs. At arrival the router
+//! may make a job FOLLOW an in-flight leader (coalescing / prefetch): it never reaches a site and is
+//! done at the leader's Done (= publish, complete() time) + its own send time.
 
 use crate::des::{Sim, Time};
 use std::collections::VecDeque;
@@ -32,8 +38,34 @@ pub struct JobTimes {
     pub hit: Time,
 }
 
-#[derive(Debug, Clone)]
+/// What a job is (D175 Q4). Seq jobs start as `Real` and become `Follower` when they join a
+/// leader; `Prefetch` / `PscPair` / `PscRebuild` are pushed by the router (PSC kinds may also
+/// relabel a seq job's own render).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JobKind {
+    #[default]
+    Real,
+    Follower,
+    Prefetch,
+    PscPair,
+    PscRebuild,
+}
+
+impl JobKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            JobKind::Real => "real",
+            JobKind::Follower => "follower",
+            JobKind::Prefetch => "prefetch",
+            JobKind::PscPair => "psc_pair",
+            JobKind::PscRebuild => "psc_rebuild",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Job {
+    /// Seq jobs: req_idx. Pushed jobs: the req_idx of the request that issued them.
     pub idx: u64,
     pub arrive: Time,
     /// Segment-cache hit: served at main, no site, no LB.
@@ -41,6 +73,41 @@ pub struct Job {
     /// Site index: set by the router at select time (None = hit, or never selected).
     pub site: Option<usize>,
     pub times: JobTimes,
+    pub kind: JobKind,
+    /// Follower only: the leader's job index.
+    pub leader: Option<usize>,
+}
+
+impl Job {
+    /// A seq request (kind Real, no site yet).
+    pub fn real(idx: u64, arrive: Time) -> Self {
+        Job {
+            idx,
+            arrive,
+            ..Default::default()
+        }
+    }
+}
+
+/// A job the router pushes during the run (arrives at `at` >= now, then like any job).
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    /// The job index the router expects (= table length when drained; checked).
+    pub index: usize,
+    pub kind: JobKind,
+    pub idx: u64,
+    pub at: Time,
+}
+
+/// What a router decides at arrival (before any LB call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    /// Go to the LB (select).
+    Lookup,
+    /// Segment-cache hit: served at main after this time.
+    Hit(Time),
+    /// Join the in-flight `leader`: done at the leader's Done + `send`.
+    Follow { leader: usize, send: Time },
 }
 
 /// What a router decides for one request at select time.
@@ -56,34 +123,63 @@ pub enum Select {
 }
 
 /// Picks the site of a request and gets the LB feedback (trace: forced real site; sim: policy).
+/// `j` = the job's index in the engine table (seq jobs: position in the seq).
 pub trait Router {
-    /// At arrival, before any LB call: Some(time at main) = segment-cache hit (Slfu).
-    fn arrive(&mut self, _job: &Job, _now: Time) -> Option<Time> {
-        None
+    /// At arrival, before any LB call: hit (Slfu), follow a leader, or look up (LB).
+    fn arrive(&mut self, _j: usize, _job: &Job, _now: Time) -> Arrival {
+        Arrival::Lookup
     }
-    fn select(&mut self, job: &Job, now: Time) -> Select;
+    fn select(&mut self, j: usize, job: &Job, now: Time) -> Select;
     /// The site starts the job: Some(asset time) replaces the drawn one (Alfu: decided by the
     /// site's asset cache at START time, one job at a time per site).
-    fn on_start(&mut self, _job: &Job, _site: usize, _now: Time) -> Option<Time> {
+    fn on_start(&mut self, _j: usize, _job: &Job, _site: usize, _now: Time) -> Option<Time> {
         None
     }
     /// The request's body is fully at main: report it to the policy (real server: finish()).
     /// Returns the policy's decision record for the event log.
-    fn complete(&mut self, job: &Job, out: &Outcome, now: Time) -> Option<serde_json::Value>;
+    fn complete(
+        &mut self,
+        j: usize,
+        job: &Job,
+        out: &Outcome,
+        now: Time,
+    ) -> Option<serde_json::Value>;
+    /// A follower got its leader's segment (leader Done + send): the router may react.
+    fn released(&mut self, _j: usize, _job: &Job, _now: Time) {}
+    /// Jobs pushed since the last call, in push order.
+    fn take_new_jobs(&mut self) -> Vec<NewJob> {
+        Vec::new()
+    }
+    /// Timers set since the last call: (absolute time, job): the engine calls `timer` then
+    /// (prefetch hold end).
+    fn take_timers(&mut self) -> Vec<(Time, usize)> {
+        Vec::new()
+    }
+    fn timer(&mut self, _j: usize, _job: &Job, _now: Time) {}
+    /// Mechanism notes since the last call: (event name, job, detail) for the event log, at now.
+    fn take_notes(&mut self) -> Vec<(&'static str, usize, serde_json::Value)> {
+        Vec::new()
+    }
 }
 
 /// Trace router: every job already carries its real site and measured times.
 pub struct Forced;
 
 impl Router for Forced {
-    fn select(&mut self, job: &Job, _now: Time) -> Select {
+    fn select(&mut self, _j: usize, job: &Job, _now: Time) -> Select {
         Select::Site {
             site: job.site.expect("trace job without a site"),
             times: job.times.clone(),
             decision: None,
         }
     }
-    fn complete(&mut self, _job: &Job, _out: &Outcome, _now: Time) -> Option<serde_json::Value> {
+    fn complete(
+        &mut self,
+        _j: usize,
+        _job: &Job,
+        _out: &Outcome,
+        _now: Time,
+    ) -> Option<serde_json::Value> {
         None
     }
 }
@@ -152,6 +248,8 @@ pub struct Outcome {
     /// Heat factor applied to this job's work amount at work start (1 = none).
     pub heat: f64,
     pub finished: bool,
+    /// Follower only: when its leader published (leader Done); 0 = not yet.
+    pub publish: Time,
 }
 
 impl Outcome {
@@ -189,9 +287,16 @@ pub enum Event {
     CacheHit(usize),
     SiteArrive(usize),
     AssetDone(usize),
-    WorkDone { job: usize, version: u32 },
+    WorkDone {
+        job: usize,
+        version: u32,
+    },
     SiteFree(usize),
     Done(usize),
+    /// A follower gets its leader's segment.
+    Release(usize),
+    /// A router timer of this job.
+    Timer(usize),
 }
 
 impl Event {
@@ -204,6 +309,8 @@ impl Event {
             Event::WorkDone { .. } => "work_done",
             Event::SiteFree(_) => "site_free",
             Event::Done(_) => "done",
+            Event::Release(_) => "release",
+            Event::Timer(_) => "timer",
         }
     }
     pub fn job(&self) -> usize {
@@ -213,7 +320,9 @@ impl Event {
             | Event::SiteArrive(j)
             | Event::AssetDone(j)
             | Event::SiteFree(j)
-            | Event::Done(j) => j,
+            | Event::Done(j)
+            | Event::Release(j)
+            | Event::Timer(j) => j,
             Event::WorkDone { job, .. } => job,
         }
     }
@@ -225,6 +334,9 @@ pub struct Trace {
     pub t: Time,
     pub event: &'static str,
     pub job: usize,
+    /// The job's req_idx (pushed jobs: the issuing request's).
+    pub req: u64,
+    pub kind: JobKind,
     pub site: Option<usize>,
     /// Site queue length after the event (site events only).
     pub queue_len: Option<usize>,
@@ -262,6 +374,8 @@ pub struct Engine {
     in_work: Vec<Vec<usize>>,
     /// Requests held at main by the policy (FIFO).
     parked: VecDeque<usize>,
+    /// Per job: its followers and their send times.
+    followers: Vec<Vec<(usize, Time)>>,
     sim: Sim<Event>,
 }
 
@@ -282,6 +396,7 @@ impl Engine {
             hist: vec![VecDeque::new(); hosts.len()],
             hosts,
             parked: VecDeque::new(),
+            followers: vec![vec![]; n],
             sites,
             out: vec![Outcome::default(); n],
             work: vec![WorkState::default(); n],
@@ -300,6 +415,7 @@ impl Engine {
     ) -> (Vec<Job>, Vec<Outcome>) {
         while let Some(ev) = self.next_event(cap) {
             self.handle(ev, router, &mut on_trace);
+            self.drain_router(router, &mut on_trace);
         }
         (self.jobs, self.out)
     }
@@ -316,6 +432,8 @@ impl Engine {
             t: self.sim.now(),
             event,
             job: j,
+            req: self.jobs[j].idx,
+            kind: self.jobs[j].kind,
             site,
             queue_len: site.map(|s| self.site_state[s].queue.len()),
             detail,
@@ -330,7 +448,7 @@ impl Engine {
         on_trace: &mut F,
     ) -> bool {
         let now = self.sim.now();
-        match router.select(&self.jobs[j], now) {
+        match router.select(j, &self.jobs[j], now) {
             Select::Park => false,
             Select::Site {
                 site,
@@ -345,6 +463,43 @@ impl Engine {
                 self.emit(on_trace, "select", j, decision);
                 true
             }
+        }
+    }
+
+    /// After every event: the router's pushed jobs, timers and notes.
+    fn drain_router<R: Router, F: FnMut(&Trace)>(&mut self, router: &mut R, on_trace: &mut F) {
+        self.take_new_jobs(router);
+        for (at, j) in router.take_timers() {
+            self.sim.schedule_at(at, Event::Timer(j));
+        }
+        for (event, j, detail) in router.take_notes() {
+            self.emit(on_trace, event, j, Some(detail));
+        }
+    }
+
+    /// Append the router's pushed jobs (index checked) and schedule their arrival.
+    fn take_new_jobs<R: Router>(&mut self, router: &mut R) {
+        for nj in router.take_new_jobs() {
+            let j = self.jobs.len();
+            assert_eq!(
+                nj.index, j,
+                "router pushed job index {} but the table is at {j}",
+                nj.index
+            );
+            assert!(
+                nj.at >= self.sim.now(),
+                "pushed job {j} arrives in the past"
+            );
+            self.jobs.push(Job {
+                idx: nj.idx,
+                arrive: nj.at,
+                kind: nj.kind,
+                ..Default::default()
+            });
+            self.out.push(Outcome::default());
+            self.work.push(WorkState::default());
+            self.followers.push(vec![]);
+            self.sim.schedule_at(nj.at, Event::Arrive(j));
         }
     }
 
@@ -363,15 +518,27 @@ impl Engine {
         {
             return; // stale: the rate changed after this was scheduled
         }
+        if let Event::Timer(_) = ev {
+            router.timer(j, &self.jobs[j], now);
+            return;
+        }
         let site = self.jobs[j].site;
         match ev {
+            Event::Timer(_) => unreachable!("handled above"),
             Event::Arrive(_) => {
                 self.emit(on_trace, "arrive", j, None);
-                if !self.jobs[j].hit
-                    && let Some(t) = router.arrive(&self.jobs[j], now)
-                {
-                    self.jobs[j].hit = true;
-                    self.jobs[j].times.hit = t;
+                if !self.jobs[j].hit {
+                    match router.arrive(j, &self.jobs[j], now) {
+                        Arrival::Lookup => {}
+                        Arrival::Hit(t) => {
+                            self.jobs[j].hit = true;
+                            self.jobs[j].times.hit = t;
+                        }
+                        Arrival::Follow { leader, send } => {
+                            self.follow(j, leader, send, on_trace);
+                            return;
+                        }
+                    }
                 }
                 if self.jobs[j].hit {
                     self.sim
@@ -386,6 +553,11 @@ impl Engine {
             Event::CacheHit(_) => {
                 self.out[j].done = now;
                 self.out[j].finished = true;
+            }
+            Event::Release(_) => {
+                self.out[j].done = now;
+                self.out[j].finished = true;
+                router.released(j, &self.jobs[j], now);
             }
             Event::SiteArrive(_) => {
                 let s = site.expect("site job");
@@ -444,8 +616,13 @@ impl Engine {
                 self.out[j].finished = true;
                 if site.is_some() {
                     self.emit(on_trace, "done", j, None);
-                    let d = router.complete(&self.jobs[j], &self.out[j], now);
+                    let d = router.complete(j, &self.jobs[j], &self.out[j], now);
                     self.emit(on_trace, "complete", j, d);
+                    // publish: every follower gets the segment after its own send time
+                    for (f, send) in std::mem::take(&mut self.followers[j]) {
+                        self.out[f].publish = now;
+                        self.sim.schedule(send, Event::Release(f));
+                    }
                     while let Some(&p) = self.parked.front() {
                         if !self.try_send(p, router, on_trace) {
                             break;
@@ -459,9 +636,36 @@ impl Engine {
         self.emit(on_trace, ev.name(), j, None);
     }
 
+    /// Job j joins leader l (D175 Q1): never reaches a site; released at l's Done + `send`.
+    fn follow<F: FnMut(&Trace)>(&mut self, j: usize, l: usize, send: Time, on_trace: &mut F) {
+        assert!(
+            l < self.jobs.len() && l != j,
+            "job {j} follows unknown job {l}"
+        );
+        assert!(
+            self.jobs[l].kind != JobKind::Follower,
+            "job {j} follows follower {l}"
+        );
+        self.jobs[j].kind = JobKind::Follower;
+        self.jobs[j].leader = Some(l);
+        if self.out[l].finished {
+            // the router should not do this (the leader left its table), but stay exact
+            self.out[j].publish = self.out[l].done;
+            self.sim.schedule(send, Event::Release(j));
+        } else {
+            self.followers[l].push((j, send));
+        }
+        self.emit(
+            on_trace,
+            "follow",
+            j,
+            Some(serde_json::json!({ "leader": l })),
+        );
+    }
+
     fn start<R: Router>(&mut self, j: usize, s: usize, router: &mut R) {
         let now = self.sim.now();
-        if let Some(a) = router.on_start(&self.jobs[j], s, now) {
+        if let Some(a) = router.on_start(j, &self.jobs[j], s, now) {
             self.jobs[j].times.asset = a;
         }
         self.site_state[s].busy = true;
@@ -571,12 +775,12 @@ mod tests {
         Job {
             idx,
             arrive: arrive_ms * MS,
-            hit: false,
             site: Some(site),
             times: JobTimes {
                 work: work_ms * MS,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -699,5 +903,174 @@ mod tests {
             (d[0] - 1500.0).abs() < 0.01 && (d[1] - 1500.0).abs() < 0.01,
             "{d:?}"
         );
+    }
+
+    /// Scripted router for the dynamic-job tests: fixed site per job, optional follows, pushes at
+    /// a given job's arrival, and a 1-slot "throttle" (Park while a job is out) when `throttle`.
+    #[derive(Default)]
+    struct Script {
+        site_of: std::collections::HashMap<usize, usize>,
+        work_ms: u64,
+        follow: std::collections::HashMap<usize, (usize, u64)>,
+        push_at_arrive: std::collections::HashMap<usize, (usize, JobKind)>,
+        new: Vec<NewJob>,
+        throttle: bool,
+        out_now: usize,
+        completed: Vec<usize>,
+        released: Vec<usize>,
+        bad_index: bool,
+    }
+
+    impl Router for Script {
+        fn arrive(&mut self, j: usize, job: &Job, now: Time) -> Arrival {
+            if let Some(&(index, kind)) = self.push_at_arrive.get(&j) {
+                self.new.push(NewJob {
+                    index: if self.bad_index { index + 1 } else { index },
+                    kind,
+                    idx: job.idx,
+                    at: now,
+                });
+            }
+            match self.follow.get(&j) {
+                Some(&(leader, send_ms)) => Arrival::Follow {
+                    leader,
+                    send: send_ms * MS,
+                },
+                None => Arrival::Lookup,
+            }
+        }
+        fn select(&mut self, j: usize, _job: &Job, _now: Time) -> Select {
+            if self.throttle && self.out_now > 0 {
+                return Select::Park;
+            }
+            self.out_now += 1;
+            Select::Site {
+                site: self.site_of.get(&j).copied().unwrap_or(0),
+                times: JobTimes {
+                    work: self.work_ms * MS,
+                    ..Default::default()
+                },
+                decision: None,
+            }
+        }
+        fn complete(
+            &mut self,
+            j: usize,
+            _job: &Job,
+            _o: &Outcome,
+            _now: Time,
+        ) -> Option<serde_json::Value> {
+            self.out_now -= 1;
+            self.completed.push(j);
+            None
+        }
+        fn released(&mut self, j: usize, _job: &Job, _now: Time) {
+            self.released.push(j);
+        }
+        fn take_new_jobs(&mut self) -> Vec<NewJob> {
+            std::mem::take(&mut self.new)
+        }
+    }
+
+    fn seq_job(idx: u64, arrive_ms: u64) -> Job {
+        Job::real(idx, arrive_ms * MS)
+    }
+
+    fn ms(t: Time) -> f64 {
+        t as f64 / MS as f64
+    }
+
+    #[test]
+    fn follower_is_released_at_leader_done_plus_send() {
+        // job 0: site 0, work 1000 -> done 1000; job 1 arrives at 200 and follows 0 (send 4 ms)
+        let mut r = Script {
+            work_ms: 1000,
+            follow: [(1, (0, 4))].into(),
+            ..Default::default()
+        };
+        let sites = vec![site(1.0, false, SiteColoc::default())];
+        let (jobs, out) = Engine::new(sites, vec![host32()], vec![seq_job(0, 0), seq_job(1, 200)])
+            .run(&mut r, Time::MAX, |_| {});
+        assert_eq!(jobs[1].kind, JobKind::Follower);
+        assert_eq!(jobs[1].leader, Some(0));
+        assert_eq!(jobs[1].site, None);
+        assert_eq!(
+            (ms(out[0].done), ms(out[1].publish), ms(out[1].done)),
+            (1000.0, 1000.0, 1004.0)
+        );
+        assert_eq!(
+            (r.completed.clone(), r.released.clone()),
+            (vec![0], vec![1])
+        );
+    }
+
+    #[test]
+    fn pushed_job_co_locates_like_a_real_job_and_leads_followers() {
+        // job 0 arrives at 0 and pushes job 2 (prefetch) to site 1 on the same host (beta 0.5 each):
+        // both work 1000 together -> 1500. Job 1 (at 100) follows the pushed job: done 1500 + 4.
+        let c = SiteColoc {
+            beta: 0.5,
+            ..Default::default()
+        };
+        let mut r = Script {
+            work_ms: 1000,
+            site_of: [(2, 1)].into(),
+            push_at_arrive: [(0, (2, JobKind::Prefetch))].into(),
+            follow: [(1, (2, 4))].into(),
+            ..Default::default()
+        };
+        let sites = vec![site(1.0, false, c.clone()), site(1.0, false, c)];
+        let (jobs, out) = Engine::new(
+            sites,
+            vec![EngineHost::default()],
+            vec![seq_job(0, 0), seq_job(1, 100)],
+        )
+        .run(&mut r, Time::MAX, |_| {});
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(
+            (jobs[2].kind, jobs[2].idx, jobs[2].site),
+            (JobKind::Prefetch, 0, Some(1))
+        );
+        assert!(
+            (ms(out[0].work_done) - 1500.0).abs() < 0.01
+                && (ms(out[2].work_done) - 1500.0).abs() < 0.01
+        );
+        assert!(
+            (ms(out[1].done) - 1504.0).abs() < 0.01,
+            "{}",
+            ms(out[1].done)
+        );
+    }
+
+    #[test]
+    fn pushed_job_parks_in_the_main_fifo() {
+        // 1-slot throttle: job 0 out (work 1000); pushed job 1 parks, is sent at 1000, done 2000
+        let mut r = Script {
+            work_ms: 1000,
+            throttle: true,
+            push_at_arrive: [(0, (1, JobKind::Prefetch))].into(),
+            ..Default::default()
+        };
+        let sites = vec![site(1.0, false, SiteColoc::default())];
+        let mut parks = 0;
+        let (_, out) =
+            Engine::new(sites, vec![host32()], vec![seq_job(0, 0)]).run(&mut r, Time::MAX, |t| {
+                parks += (t.event == "park" && t.kind == JobKind::Prefetch) as u32
+            });
+        assert_eq!(parks, 1);
+        assert_eq!((ms(out[1].select), ms(out[1].done)), (1000.0, 2000.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "router pushed job index")]
+    fn pushed_index_must_match_the_table() {
+        let mut r = Script {
+            work_ms: 10,
+            push_at_arrive: [(0, (1, JobKind::Prefetch))].into(),
+            bad_index: true,
+            ..Default::default()
+        };
+        let sites = vec![site(1.0, false, SiteColoc::default())];
+        Engine::new(sites, vec![host32()], vec![seq_job(0, 0)]).run(&mut r, Time::MAX, |_| {});
     }
 }

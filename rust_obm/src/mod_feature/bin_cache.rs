@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use crate::mod_feature::{CachePolicy, PolicyCache};
+use crate::mod_feature::{CacheIndex, CachePolicy, PolicyCache};
 use crate::mod_load_balancer::TimesFeedback;
 use crate::mod_load_balancer::config::{Config, Render};
 
@@ -147,12 +147,235 @@ impl BinCache {
     }
 }
 
+/// `BinCache` without storage: two `CacheIndex` (keys, sizes, use counts) + the threshold. The
+/// simulator (rust_sim) uses it so its bins evict exactly like the real ones; the caller gives
+/// the cost (normally `BinCache::cost_s` on the simulated times). Same rules as `BinCache`:
+/// bin chosen once at insert (cost >= threshold -> upper), a key never in both bins, `get`
+/// tries the lower bin first.
+pub struct BinIndex {
+    lower: CacheIndex,
+    upper: CacheIndex,
+    threshold_s: f64,
+}
+
+impl BinIndex {
+    /// Errors: InvalidInput if `threshold_s` is not a positive number (as `BinCache::new`).
+    pub fn new(
+        lower_cap: usize,
+        upper_cap: usize,
+        threshold_s: f64,
+        policy: CachePolicy,
+    ) -> io::Result<Self> {
+        if !(threshold_s.is_finite() && threshold_s > 0.0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bin threshold must be a positive number of seconds, got {threshold_s}"),
+            ));
+        }
+        Ok(Self {
+            lower: CacheIndex::new(lower_cap, policy),
+            upper: CacheIndex::new(upper_cap, policy),
+            threshold_s,
+        })
+    }
+
+    pub fn policy(&self) -> CachePolicy {
+        self.lower.policy()
+    }
+
+    pub fn threshold_s(&self) -> f64 {
+        self.threshold_s
+    }
+
+    /// The bin a segment of this cost goes to.
+    pub fn bin_for(&self, cost_s: f64) -> Bin {
+        if cost_s >= self.threshold_s {
+            Bin::Upper
+        } else {
+            Bin::Lower
+        }
+    }
+
+    fn index(&mut self, bin: Bin) -> &mut CacheIndex {
+        match bin {
+            Bin::Lower => &mut self.lower,
+            Bin::Upper => &mut self.upper,
+        }
+    }
+
+    /// `BinCache::add` without storage: Ok((bin, evicted keys of that bin)). Errors as
+    /// `BinCache::add`: AlreadyExists "in other bin, <bin>" (a peek, not a use) or
+    /// "in <bin> bin" (a use); InvalidInput if bigger than the bin.
+    pub fn add(&mut self, key: &str, size: usize, cost_s: f64) -> io::Result<(Bin, Vec<String>)> {
+        let bin = self.bin_for(cost_s);
+        let other = match bin {
+            Bin::Lower => Bin::Upper,
+            Bin::Upper => Bin::Lower,
+        };
+        if self.index(other).contains_key(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("in other bin, {other}"),
+            ));
+        }
+        match self.index(bin).add(key, size) {
+            Ok(victims) => Ok((bin, victims)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("in {bin} bin"),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `BinCache::get` without storage: a use in the bin that holds `key` (lower tried first,
+    /// each try one clock step of that bin). Some(bin) on a hit.
+    pub fn get(&mut self, key: &str) -> Option<Bin> {
+        if self.lower.use_key(key) {
+            Some(Bin::Lower)
+        } else if self.upper.use_key(key) {
+            Some(Bin::Upper)
+        } else {
+            None
+        }
+    }
+
+    /// Peek: not a use.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.lower.contains_key(key) || self.upper.contains_key(key)
+    }
+
+    /// The bin holding `key` (peek).
+    pub fn bin_of(&self, key: &str) -> Option<Bin> {
+        if self.lower.contains_key(key) {
+            Some(Bin::Lower)
+        } else if self.upper.contains_key(key) {
+            Some(Bin::Upper)
+        } else {
+            None
+        }
+    }
+
+    /// Bytes held by both bins.
+    pub fn used(&self) -> usize {
+        self.lower.used() + self.upper.used()
+    }
+
+    /// Bytes held by one bin.
+    pub fn used_in(&self, bin: Bin) -> usize {
+        match bin {
+            Bin::Lower => self.lower.used(),
+            Bin::Upper => self.upper.used(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::mod_load_balancer::config::{Decode, Encode};
     use std::fs;
     use std::path::PathBuf;
+
+    /// Tiny deterministic generator for the recorded sequences (no rand dependency).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Guard (sim v2 ticket 02): BinIndex and the real BinCache, fed the same add / get
+    /// sequence, give the same results (bin, error text, hit / miss) and hold the same keys in
+    /// the same bins after every step, for both policies and gpu / cpu render costs.
+    #[test]
+    fn test_index_evicts_like_the_bin_cache() {
+        for (policy, seed) in [
+            (CachePolicy::Lru, 1),
+            (CachePolicy::Lfu, 2),
+            (CachePolicy::Lru, 3),
+            (CachePolicy::Lfu, 4),
+        ] {
+            let dir = test_dir(&format!("guard_{policy}_{seed}"));
+            let real = BinCache::new(dir.join("lo"), dir.join("hi"), 60, 40, 6.0, policy).unwrap();
+            let mut idx = BinIndex::new(60, 40, 6.0, policy).unwrap();
+            let mut rng = Lcg(seed);
+            let (mut hits, mut evicting_adds, mut errors) = (0, 0, 0);
+            for step in 0..3000 {
+                let key = format!("k{}", rng.next(30));
+                if rng.next(3) == 0 {
+                    let got = real.get(&key).map(|(_, size)| size);
+                    let bin = idx.get(&key);
+                    assert_eq!(
+                        got.is_some(),
+                        bin.is_some(),
+                        "{policy} step {step} get {key}"
+                    );
+                    hits += got.is_some() as u32;
+                } else {
+                    let big = rng.next(10) == 0;
+                    let size = 1 + rng.next(if big { 45 } else { 12 }) as usize;
+                    let fb = feedback(rng.next(4000) as i64, rng.next(9000) as i64);
+                    let cfg = if rng.next(2) == 0 { GPU } else { CPU };
+                    let r = real.add(&fb, &cfg, &key, &vec![0u8; size]);
+                    let i = idx.add(&key, size, BinCache::cost_s(&fb, &cfg));
+                    match (&r, &i) {
+                        (Ok(b), Ok((bi, victims))) => {
+                            assert_eq!(b, bi, "{policy} step {step} add {key}");
+                            evicting_adds += !victims.is_empty() as u32;
+                        }
+                        (Err(e), Err(ei)) => {
+                            assert_eq!(e.kind(), ei.kind(), "{policy} step {step} add {key}");
+                            assert_eq!(e.to_string(), ei.to_string());
+                            errors += 1;
+                        }
+                        _ => panic!("{policy} step {step} add {key}: real {r:?} index {i:?}"),
+                    }
+                }
+                for k in 0..30 {
+                    let k = format!("k{k}");
+                    let real_bin = if real.lower_cache.contains_key(&k) {
+                        Some(Bin::Lower)
+                    } else if real.upper_cache.contains_key(&k) {
+                        Some(Bin::Upper)
+                    } else {
+                        None
+                    };
+                    assert_eq!(real_bin, idx.bin_of(&k), "{policy} step {step} key {k}");
+                }
+                assert_eq!(real.used(), idx.used());
+                assert_eq!(real.lower_cache.used(), idx.used_in(Bin::Lower));
+            }
+            // the sequence really exercised eviction, hits and both error kinds
+            assert!(
+                hits > 100 && evicting_adds > 100 && errors > 100,
+                "{hits} {evicting_adds} {errors}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn test_index_rejects_bad_threshold_and_routes_by_cost() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(BinIndex::new(10, 10, bad, CachePolicy::Lru).is_err());
+        }
+        let mut idx = BinIndex::new(100, 100, 6.0, CachePolicy::Lfu).unwrap();
+        assert_eq!(idx.add("cheap", 4, 3.0).unwrap(), (Bin::Lower, vec![]));
+        assert_eq!(idx.add("dear", 8, 6.0).unwrap(), (Bin::Upper, vec![])); // threshold -> upper
+        assert_eq!(
+            idx.add("cheap", 4, 7.0).unwrap_err().to_string(),
+            "in other bin, lower"
+        );
+        assert_eq!(idx.get("dear"), Some(Bin::Upper));
+        assert_eq!(idx.get("none"), None);
+        assert_eq!((idx.used(), idx.used_in(Bin::Upper)), (12, 8));
+        assert_eq!(idx.policy(), CachePolicy::Lfu);
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("obm_bin_cache_{name}_{}", std::process::id()))
