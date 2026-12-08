@@ -1,0 +1,7 @@
+kind,tier,factor,n,source
+pair,cpu,0.936632,0,pooled
+pair,gpu,0.918927,313,fit
+pair,llvm,0.97331,93,fit
+rebuild,cpu,0.862348,43,fit
+rebuild,gpu,0.907845,472,fit
+rebuild,llvm,0.989184,115,fit

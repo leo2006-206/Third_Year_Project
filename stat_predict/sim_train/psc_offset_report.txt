@@ -1,0 +1,137 @@
+PSC Pair / Rebuild Work Offset Fit Report (Ticket 08, D175 Q6)
+========================================================================
+stat_root  : /home/leowong/SCC/Project/ThirdYearProject/stat
+model_dir  : /home/leowong/SCC/Project/ThirdYearProject/temp/wt/pscoff/sim/model
+runs       : 26 (datasets=('sitefix', 'long3600'), label contains PSC11)
+min_cell_n : 30 (cells with n < 30 -> pooled median per kind)
+
+1. Per-Run Log-to-CSV Match Rates
+------------------------------------------------------------------------
+run                                                         cre  reb     match  tot_eq  wrk_eq
+sitefix/seed2037/run_a0.5_c1/mct_PSC11_1.csv                 18   62   80/80    80/80   80/80 
+sitefix/seed2037/run_a0.5_c1/mct_SlfuAlfuPSC11_1.csv         13    1   14/14    14/14   14/14 
+sitefix/seed2037/run_a0.5_c1/mct_SlfuAlfuPSC11_2.csv         13    1   14/14    14/14   14/14 
+sitefix/seed2037/run_a0.5_c2/mct_PSC11_1.csv                 17   60   77/77    77/77   77/77 
+sitefix/seed2037/run_a0.5_c2/mct_SlfuAlfuPSC11_1.csv         13    1   14/14    14/14   14/14 
+sitefix/seed2037/run_a0.5_c2/mct_SlfuAlfuPSC11_2.csv         12    1   13/13    13/13   13/13 
+sitefix/seed2037/run_a1.2_c1/mct_PSC11_1.csv                 18   27   45/45    45/45   45/45 
+sitefix/seed2037/run_a1.2_c1/mct_SlfuAlfuPSC11_1.csv         14    3   17/17    17/17   17/17 
+sitefix/seed2037/run_a1.2_c1/mct_SlfuAlfuPSC11_2.csv         15    6   21/21    21/21   21/21 
+sitefix/seed2037/run_a1.2_c2/mct_PSC11_1.csv                 16   25   41/41    41/41   41/41 
+sitefix/seed2037/run_a1.2_c2/mct_SlfuAlfuPSC11_1.csv         13    7   20/20    20/20   20/20 
+sitefix/seed2037/run_a1.2_c2/mct_SlfuAlfuPSC11_2.csv         13    6   19/19    19/19   19/19 
+sitefix/seed2042/run_a0.5_c1/mct_PSC11_1.csv                 16   51   67/67    67/67   67/67 
+sitefix/seed2042/run_a0.5_c1/mct_SlfuAlfuPSC11_1.csv         11   10   21/21    21/21   21/21 
+sitefix/seed2042/run_a0.5_c1/mct_SlfuAlfuPSC11_2.csv         12   10   22/22    22/22   22/22 
+sitefix/seed2042/run_a0.5_c2/mct_PSC11_1.csv                 13   47   60/60    60/60   60/60 
+sitefix/seed2042/run_a0.5_c2/mct_SlfuAlfuPSC11_1.csv          9    9   18/18    18/18   18/18 
+sitefix/seed2042/run_a0.5_c2/mct_SlfuAlfuPSC11_2.csv          8    9   17/17    17/17   17/17 
+sitefix/seed2042/run_a1.2_c1/mct_PSC11_1.csv                 19   32   51/51    51/51   51/51 
+sitefix/seed2042/run_a1.2_c1/mct_SlfuAlfuPSC11_1.csv         13    4   17/17    17/17   17/17 
+sitefix/seed2042/run_a1.2_c1/mct_SlfuAlfuPSC11_2.csv         13    1   14/14    14/14   14/14 
+sitefix/seed2042/run_a1.2_c2/mct_PSC11_1.csv                 19   33   52/52    52/52   52/52 
+sitefix/seed2042/run_a1.2_c2/mct_SlfuAlfuPSC11_1.csv         12    6   18/18    18/18   18/18 
+sitefix/seed2042/run_a1.2_c2/mct_SlfuAlfuPSC11_2.csv         11    6   17/17    17/17   17/17 
+long3600/seed2037/run_a1.2_c1/mct_SlfuAlfuPSC11_1.csv        38  105  143/143  143/143 143/143
+long3600/seed2037/run_a1.2_c2/mct_SlfuAlfuPSC11_1.csv        37  107  144/144  144/144 144/144
+------------------------------------------------------------------------
+TOTAL: 1036/1036 matched (100.00%), create=406, rebuild=630, exact_total_ms=1036/1036, exact_t_work=1036/1036, missing_features=0
+
+2. Fitted PSC Offsets (sim/model/psc_offset.csv)
+------------------------------------------------------------------------
+kind     tier     factor     n  source     p10     p90  nocoloc
+pair     cpu      0.9366     0  pooled    -       -        -   
+pair     gpu      0.9189   313     fit  0.8557  1.0072   1.0013
+pair     llvm     0.9733    93     fit  0.9213  1.0509   1.0828
+rebuild  cpu      0.8623    43     fit  0.7375  1.1060   1.0269
+rebuild  gpu      0.9078   472     fit  0.7639  0.9776   0.9621
+rebuild  llvm     0.9892   115     fit  0.9108  1.0713   1.1108
+
+Pooled per kind (used for thin cells n < min_cell_n):
+  pair     pooled: n= 406  median=0.9366  [p10=0.8636, p90=1.0182]
+  rebuild  pooled: n= 630  median=0.9181  [p10=0.7665, p90=1.0376]
+
+3. Breakdown by (kind, tier, show)
+------------------------------------------------------------------------
+  pair     gpu   forecast.json          n= 223  median=0.9373  [p10=0.876, p90=1.005]
+  pair     gpu   forest720.json         n=  34  median=0.8366  [p10=0.803, p90=0.911]
+  pair     gpu   forest720_leaves.json  n=  56  median=0.9082  [p10=0.856, p90=1.034]
+  pair     llvm  forecast.json          n=  62  median=0.9706  [p10=0.893, p90=1.041]
+  pair     llvm  forest720.json         n=  10  median=0.9590  [p10=0.936, p90=0.995]
+  pair     llvm  forest720_leaves.json  n=  21  median=1.0131  [p10=0.967, p90=1.079]
+  rebuild  cpu   forecast.json          n=  18  median=0.7503  [p10=0.717, p90=0.795]
+  rebuild  cpu   forest720.json         n=  11  median=0.8766  [p10=0.844, p90=0.919]
+  rebuild  cpu   forest720_leaves.json  n=  14  median=1.0668  [p10=0.907, p90=1.136]
+  rebuild  gpu   forecast.json          n= 187  median=0.8005  [p10=0.745, p90=0.899]
+  rebuild  gpu   forest720.json         n=  91  median=0.9225  [p10=0.867, p90=0.978]
+  rebuild  gpu   forest720_leaves.json  n= 194  median=0.9402  [p10=0.899, p90=1.167]
+  rebuild  llvm  forecast.json          n=  46  median=0.9652  [p10=0.909, p90=1.050]
+  rebuild  llvm  forest720.json         n=  21  median=1.0022  [p10=0.947, p90=1.062]
+  rebuild  llvm  forest720_leaves.json  n=  48  median=0.9933  [p10=0.911, p90=1.110]
+
+4. Breakdown by (kind, tier, machine) and split
+------------------------------------------------------------------------
+  pair     gpu   om  n=  96  median=0.9024
+  pair     gpu   rs  n= 217  median=0.9366
+  pair     llvm  om  n=  22  median=0.9363
+  pair     llvm  rs  n=  71  median=0.9811
+  rebuild  cpu   om  n=  22  median=0.8480
+  rebuild  cpu   rs  n=  21  median=0.8659
+  rebuild  gpu   om  n= 276  median=0.9084
+  rebuild  gpu   rs  n= 196  median=0.9076
+  rebuild  llvm  om  n=  69  median=0.9832
+  rebuild  llvm  rs  n=  46  median=0.9946
+
+  pair     gpu   holdout n= 116  median=0.9120
+  pair     gpu   train   n= 197  median=0.9250
+  pair     llvm  holdout n=  40  median=0.9733
+  pair     llvm  train   n=  53  median=0.9767
+  rebuild  cpu   holdout n=  21  median=0.8659
+  rebuild  cpu   train   n=  22  median=0.8573
+  rebuild  gpu   holdout n= 157  median=0.9264
+  rebuild  gpu   train   n= 315  median=0.8960
+  rebuild  llvm  holdout n=  40  median=0.9922
+  rebuild  llvm  train   n=  75  median=0.9861
+
+5. Sanity Check: Plain Renders in Same Runs & Comparison vs psc_sim_cost.md s8
+------------------------------------------------------------------------
+Plain (non-PSC) renders in the same 26 PSC11 runs vs sim truth work model (no path offset):
+  plain    cpu   n=  202  median(meas/pred)=0.9905
+  plain    gpu   n= 5936  median(meas/pred)=1.0041
+  plain    llvm  n= 1277  median(meas/pred)=1.0115
+
+Comparison vs psc_sim_cost.md section 8 reference (pair ~1.5x gpu, rebuild ~1.9x):
+  Fitted PSC11 offsets on gpu are pair=0.9189 and rebuild=0.9078 — substantially LOWER than 1.5x / 1.9x (~0.86-0.99 across all cells).
+  Why the real PSC11 data differs from section 8 (verified against site logs + stage timings):
+  (a) Workload mix: PSC11 (step rule 1 s / 1 s) ONLY cuts forecast.json, forest720.json,
+      and forest720_leaves.json — NEVER f1.json or f1_full.json (save < 1 s). Section 8
+      already noted gpu forest/forecast pair extra was OK while f1/f1_full was 2x underpredicted.
+  (b) Co-location & host contention: section 8 ran 3 parallel sites without co-location
+      correction (even direct was 1.26x om1 / 1.19x rs1), and its 1.91x rebuild came from
+      a host benchmark with 3 parallel Danas + busy om3 container. Here the D171 truth model
+      (work_coef x factor x coloc/heat) already absorbs ~1.08-1.20x co-location.
+  (c) Show baseline level: forecast / forest720 / forest720_leaves already have D167 plain
+      offsets of ~0.88-0.98 in sim/model/offset.csv (e.g. forecast encodes faster than the
+      all-show mean because its static map compresses easily). Plain renders in these same
+      runs average 0.99-1.01, confirming the work model & matching are bug-free.
+
+6. Unsure / Decisions Made
+------------------------------------------------------------------------
+- Offsets ~0.86-0.99 vs ticket's 1.5x / 1.9x sanity expectation: kept the exact data-fitted
+  medians from the 26 replayable PSC11 runs (100% matched on exact total_ms and mct done
+  t_work, and verified against Dana site logs). Do NOT inflate toward 1.5x/1.9x.
+- mct_SlfuAlfuPSC11_2.csv repeat runs (8 files in sitefix): INCLUDED alongside _1.csv so
+  all 26 replayable PSC11 runs in spec.md (8 PSC11 + 18 SlfuAlfuPSC11) are used. Impact vs
+  _1-only is < 0.006 in every cell.
+- mct_PSC0.5-0.5_1.csv (8 files in sitefix): EXCLUDED per prompt (<label> containing PSC11)
+  and spec.md scope. PSC0.5-0.5 cuts f1/f1_full (ratios 1.13-1.19) which PSC11 never cuts;
+  including it would bias PSC11 gpu rebuild up from 0.908 to 0.942.
+- Thin/unobserved cells: (pair, cpu) has n=0 in all 26 PSC11 runs (MCT never routes heavy
+  pairs to slow CPU sites) -> emitted with n=0, source=pooled (pair pooled median).
+  cpudec_* tiers have 0 PSC runs and are omitted (matching offset*.csv tiers {cpu,gpu,llvm});
+  ticket 09 should fall back to the kind's pooled factor (or 1.0) for any unseen tier.
+- Per-show spread inside rebuild gpu: forecast (0.800, n=187) vs forest720 (0.923, n=91) vs
+  forest720_leaves (0.940, n=194). Kept single per-(kind, tier) median per D175 Q6.
+- Non-stacking with D167 offset.csv: per D175 Q6 and timing_model.md s9, these offsets were
+  fitted against work_coef x factor x coloc (WITHOUT full-path offset.csv), so ticket 09 must
+  apply psc_offset(kind, tier) INSTEAD OF (not on top of) offset.csv for pair/rebuild jobs.
