@@ -25,3 +25,16 @@ a0_ms = 2.801272
 a_rtt = 5.902965
 b0_ms_per_mb = 5.202758
 b_rtt_per_mb = 2.787266
+
+[asset_two_phase]
+# Deterministic A-1: Phase 1 serial + Phase 2 max across parallel tracks, TCP slow-start (log2) + AIMD (sqrt), q1_rtt = 0
+q0_ms = 62.746628
+e0_ms = 6.802400
+r1_rtt = 2.392673
+hit_ms = 5.378800
+iw_mb = 0.014600
+c1_rtt = 0.000000
+c2_rtt2 = 0.00000000
+s1_rtt = 5.185842
+s2_rtt2 = 0.03379569
+v0_ms_per_mb = 2.539322

@@ -210,6 +210,10 @@ pub struct Setting {
     /// Co-location slowdown per OTHER same-host site in its work phase (0 = off).
     #[serde(default)]
     pub beta: f64,
+    /// Optional multiplier on drawn site service (work and asset; U excluded) for sensitivity bands
+    /// (D184: +-1% service band). Absent = 1.0 (unscaled, byte-identical to v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_scale: Option<f64>,
     #[serde(default)]
     pub log_level: LogLevel,
     #[serde(default)]
@@ -279,6 +283,11 @@ impl Setting {
         }
         if self.beta < 0.0 {
             return Err("beta < 0".into());
+        }
+        if let Some(s) = self.service_scale
+            && !(s > 0.0 && s.is_finite())
+        {
+            return Err(format!("service_scale {s} must be > 0 and finite"));
         }
         Ok(())
     }

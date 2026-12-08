@@ -138,6 +138,7 @@ fn need(m: &BTreeMap<String, f64>, path: &str, k: &str) -> Result<f64, String> {
 struct PathAssets {
     /// Fetches without a cache: own files (small + video) + duplicate asks (fetched again).
     n_files: f64,
+    n_dup: f64,
     video_mb: f64,
     resp_bytes: u64,
 }
@@ -153,6 +154,7 @@ fn read_asset_paths(path: &str) -> Result<(HashMap<String, PathAssets>, Vec<Stri
             t.str(r, "path")?.to_string(),
             PathAssets {
                 n_files: t.f64(r, "n_small")? + t.f64(r, "n_video")? + t.f64(r, "n_dup")?,
+                n_dup: t.f64(r, "n_dup")?,
                 video_mb: t.f64(r, "video_bytes")? / 1e6,
                 resp_bytes: t.f64(r, "resp_bytes")?.round().max(0.0) as u64,
             },
@@ -181,6 +183,51 @@ pub struct MachineBusy {
     pub heat_g: f64,
     pub heat_window_s: f64,
     pub heat_threshold: f64,
+}
+
+/// One asset_files.csv row for deterministic A-1 two-phase model.
+struct TwoPhaseFile {
+    resource: String,
+    bytes: u64,
+    next: bool,
+    /// 0 = next-segment prefetch, 1 = Phase 1 serial, 2 = Phase 2 parallel track, 3 = lazy late-frame PNG.
+    phase: u8,
+    track: usize,
+}
+
+type TwoPhaseFileMap = HashMap<String, (usize, Vec<TwoPhaseFile>)>;
+
+/// asset_files.csv (with phase, track columns) -> per path: (n_tracks, [TwoPhaseFile]).
+fn read_asset_files_two_phase(path: &str, order: &[String]) -> Result<TwoPhaseFileMap, String> {
+    let t = Table::read(Path::new(path))?;
+    let mut raw: HashMap<String, (HashMap<String, usize>, Vec<TwoPhaseFile>)> = HashMap::new();
+    for r in 0..t.rows.len() {
+        let i = t.u64(r, "path_idx")? as usize;
+        let p = order
+            .get(i)
+            .ok_or(format!("{path}: path_idx {i} not in the path table"))?;
+        let next = t.u64(r, "next")? == 1;
+        let phase = t.u64(r, "phase")? as u8;
+        let trk_str = t.str(r, "track")?;
+        let entry = raw.entry(p.clone()).or_default();
+        let track = if phase == 2 {
+            let next_id = entry.0.len();
+            *entry.0.entry(trk_str.to_string()).or_insert(next_id)
+        } else {
+            0
+        };
+        entry.1.push(TwoPhaseFile {
+            resource: t.str(r, "resource")?.to_string(),
+            bytes: t.u64(r, "bytes")?,
+            next,
+            phase,
+            track,
+        });
+    }
+    Ok(raw
+        .into_iter()
+        .map(|(p, (trks, rows))| (p, (trks.len(), rows)))
+        .collect())
 }
 
 /// One asset_files.csv row: resource, bytes, next-segment file (cache fill only, no asset time).
@@ -611,6 +658,95 @@ impl UTable {
     }
 }
 
+struct AssetTwoPhaseModel {
+    q0: f64,
+    e0: f64,
+    r1: f64,
+    hit_ms: f64,
+    iw_mb: f64,
+    c1: f64,
+    c2: f64,
+    s1: f64,
+    s2: f64,
+    v0: f64,
+    files: TwoPhaseFileMap,
+}
+
+impl AssetTwoPhaseModel {
+    fn file_ms(&self, bytes: u64, rtt: f64) -> f64 {
+        let mb = bytes as f64 / 1e6;
+        let mut ms = self.e0 + self.r1 * rtt;
+        if mb > self.iw_mb {
+            let l2 = (1.0 + mb / self.iw_mb).log2();
+            let sq = mb.sqrt();
+            ms += (self.c1 * rtt + self.c2 * rtt * rtt) * l2
+                + (self.s1 * rtt + self.s2 * rtt * rtt) * sq
+                + self.v0 * mb;
+        }
+        ms
+    }
+
+    fn nocache_ms(&self, path: &str, n_dup: f64, rtt: f64) -> f64 {
+        // Without an asset cache, duplicate Phase-1 asks are re-fetched over the network.
+        let mut ms = self.q0 + n_dup * (self.e0 + self.r1 * rtt);
+        if let Some((n_trks, list)) = self.files.get(path) {
+            let mut p2 = vec![0.0_f64; *n_trks];
+            for f in list {
+                if f.next || f.phase == 3 {
+                    continue;
+                }
+                if f.phase == 1 {
+                    ms += self.e0 + self.r1 * rtt;
+                } else if f.phase == 2 {
+                    p2[f.track] += self.file_ms(f.bytes, rtt);
+                }
+            }
+            ms += p2.into_iter().fold(0.0_f64, f64::max);
+        }
+        ms
+    }
+
+    fn cached_ms(
+        &self,
+        path: &str,
+        rtt: f64,
+        cache: &mut rust_obm::mod_feature::CacheIndex,
+    ) -> (f64, u32, u32) {
+        let (mut ms, mut hits, mut misses) = (self.q0, 0u32, 0u32);
+        if let Some((n_trks, list)) = self.files.get(path) {
+            let mut p2 = vec![0.0_f64; *n_trks];
+            for f in list {
+                if f.next || f.phase == 3 {
+                    if !cache.use_key(&f.resource) && (f.bytes as usize) <= cache.byte_cap() {
+                        cache.insert(&f.resource, f.bytes as usize);
+                    }
+                    continue;
+                }
+                if cache.use_key(&f.resource) {
+                    hits += 1;
+                    if f.phase == 1 {
+                        ms += self.hit_ms;
+                    } else if f.phase == 2 {
+                        p2[f.track] += self.hit_ms;
+                    }
+                } else {
+                    misses += 1;
+                    if f.phase == 1 {
+                        ms += self.e0 + self.r1 * rtt;
+                    } else if f.phase == 2 {
+                        p2[f.track] += self.file_ms(f.bytes, rtt);
+                    }
+                    if (f.bytes as usize) <= cache.byte_cap() {
+                        cache.insert(&f.resource, f.bytes as usize);
+                    }
+                }
+            }
+            ms += p2.into_iter().fold(0.0_f64, f64::max);
+        }
+        (ms, hits, misses)
+    }
+}
+
 enum WorkKind {
     Fixed(f64),
     Sampled(Box<WorkModel>),
@@ -618,6 +754,7 @@ enum WorkKind {
 enum AssetKind {
     Fixed(f64),
     Mech(AssetModel),
+    TwoPhase(AssetTwoPhaseModel),
 }
 enum BodyKind {
     Fixed(f64),
@@ -788,6 +925,8 @@ pub struct Models {
     rtt: Vec<f64>,
     hit: f64,
     psc: Option<PscModel>,
+    /// Optional multiplier on drawn site service (work + asset; U excluded, D184).
+    service_scale: Option<f64>,
 }
 
 impl Models {
@@ -829,6 +968,27 @@ impl Models {
                     },
                 })
             }
+            "two_phase" => {
+                let p = param_str("asset", &m.asset, "network")?;
+                let t = toml_table(p, "asset_two_phase")?;
+                load_paths(&mut paths, "asset", &m.asset)?;
+                let f = param_str("asset", &m.asset, "files")?;
+                let files =
+                    read_asset_files_two_phase(f, &paths.as_ref().expect("loaded above").1.1)?;
+                AssetKind::TwoPhase(AssetTwoPhaseModel {
+                    q0: need(&t, p, "q0_ms")?,
+                    e0: need(&t, p, "e0_ms")?,
+                    r1: need(&t, p, "r1_rtt")?,
+                    hit_ms: need(&t, p, "hit_ms")?,
+                    iw_mb: need(&t, p, "iw_mb")?,
+                    c1: need(&t, p, "c1_rtt")?,
+                    c2: need(&t, p, "c2_rtt2")?,
+                    s1: need(&t, p, "s1_rtt")?,
+                    s2: need(&t, p, "s2_rtt2")?,
+                    v0: need(&t, p, "v0_ms_per_mb")?,
+                    files,
+                })
+            }
             k => return Err(refuse("asset", k)),
         };
         let body = match m.body.kind.as_str() {
@@ -868,6 +1028,7 @@ impl Models {
                 None => None,
                 Some(slot) => Some(PscModel::load(slot, setting)?),
             },
+            service_scale: setting.service_scale,
         })
     }
 
@@ -944,7 +1105,11 @@ impl Models {
             let p = self.psc.as_ref().expect("check_psc first");
             let off = p.offset(job.kind.name(), &w.site_tier[site], full);
             let ratio = off * w.residuals[w.site_residual[site]].draw(&mut rng);
-            d.times.work = from_ms(mean * ratio);
+            let scaled = match self.service_scale {
+                Some(s) => mean * ratio * s,
+                None => mean * ratio,
+            };
+            d.times.work = from_ms(scaled);
             d.stage_frac = if mean > 0.0 {
                 st.map(|x| x / mean)
             } else {
@@ -963,16 +1128,17 @@ impl Models {
         (d, fallback)
     }
 
-    /// Asset-cache support: a mechanistic asset slot with a `files` list.
+    /// Asset-cache support: a mechanistic (with `files`) or two_phase asset slot.
     pub fn check_asset_cache(&self) -> Result<(), String> {
         match &self.asset {
             AssetKind::Mech(a) if a.files.is_some() => Ok(()),
-            _ => Err("asset cache on: the asset slot must be 'mechanistic' with a 'files' list (sim/model/asset_files.csv)".into()),
+            AssetKind::TwoPhase(_) => Ok(()),
+            _ => Err("asset cache on: the asset slot must be 'mechanistic' (with 'files') or 'two_phase' (sim/model/asset_files.csv)".into()),
         }
     }
 
     /// Asset time (ms) of `path` on `site` through that site's asset cache: hits cost
-    /// hit_file_ms, misses pay the fetch and are added (rust_obm CacheIndex = PolicyCache policy).
+    /// hit_file_ms / hit_ms, misses pay the fetch and are added (rust_obm CacheIndex = PolicyCache policy).
     /// Returns (ms, hits, misses).
     pub fn asset_cached(
         &self,
@@ -980,30 +1146,37 @@ impl Models {
         site: usize,
         cache: &mut rust_obm::mod_feature::CacheIndex,
     ) -> (f64, u32, u32) {
-        let AssetKind::Mech(a) = &self.asset else {
-            panic!("check_asset_cache first")
-        };
-        let files = a.files.as_ref().expect("check_asset_cache first");
         let rtt = self.rtt[site];
-        let (mut ms, mut hits, mut misses) = (a.request_ms(rtt), 0, 0);
-        for (res, bytes, next) in files.get(path).map(Vec::as_slice).unwrap_or(&[]) {
-            if *next {
-                // next-segment file: fetched during the render -> fills the cache, no asset time
-                if !cache.use_key(res) && (*bytes as usize) <= cache.byte_cap() {
-                    cache.insert(res, *bytes as usize);
+        let (mut ms, hits, misses) = match &self.asset {
+            AssetKind::Mech(a) => {
+                let files = a.files.as_ref().expect("check_asset_cache first");
+                let (mut ms, mut hits, mut misses) = (a.request_ms(rtt), 0, 0);
+                for (res, bytes, next) in files.get(path).map(Vec::as_slice).unwrap_or(&[]) {
+                    if *next {
+                        // next-segment file: fetched during the render -> fills the cache, no asset time
+                        if !cache.use_key(res) && (*bytes as usize) <= cache.byte_cap() {
+                            cache.insert(res, *bytes as usize);
+                        }
+                        continue;
+                    }
+                    if cache.use_key(res) {
+                        ms += a.hit_file_ms;
+                        hits += 1;
+                    } else {
+                        ms += a.file_ms(*bytes, rtt);
+                        misses += 1;
+                        if (*bytes as usize) <= cache.byte_cap() {
+                            cache.insert(res, *bytes as usize);
+                        }
+                    }
                 }
-                continue;
+                (ms, hits, misses)
             }
-            if cache.use_key(res) {
-                ms += a.hit_file_ms;
-                hits += 1;
-            } else {
-                ms += a.file_ms(*bytes, rtt);
-                misses += 1;
-                if (*bytes as usize) <= cache.byte_cap() {
-                    cache.insert(res, *bytes as usize);
-                }
-            }
+            AssetKind::TwoPhase(a) => a.cached_ms(path, rtt, cache),
+            AssetKind::Fixed(_) => panic!("check_asset_cache first"),
+        };
+        if let Some(s) = self.service_scale {
+            ms *= s;
         }
         (ms, hits, misses)
     }
@@ -1132,6 +1305,10 @@ impl Models {
                     + p.n_files * (a.e0 + a.r * rtt)
                     + p.video_mb * a.video_ms_per_mb(rtt)
             }
+            AssetKind::TwoPhase(a) => {
+                let p = pa.expect("paths loaded with the asset slot");
+                a.nocache_ms(path, p.n_dup, rtt)
+            }
         };
         let body = match &self.body {
             BodyKind::Fixed(ms) => *ms,
@@ -1143,6 +1320,10 @@ impl Models {
         let u = match &self.u {
             UKind::Fixed(ms) => *ms,
             UKind::Table(t) => t.at(rtt, uniform(&mut seeds.keyed("u", key))),
+        };
+        let (work, asset) = match self.service_scale {
+            Some(s) => (work * s, asset * s),
+            None => (work, asset),
         };
         Drawn {
             times: JobTimes {
@@ -1229,5 +1410,127 @@ mod tests {
         assert_eq!(tier("gpu", "gpu"), "gpu");
         assert_eq!(tier("gpu", "llvmpipe"), "llvm");
         assert_eq!(tier("cpu", "cpu"), "cpudec_cpu");
+    }
+
+    #[test]
+    fn service_scale_scales_work_and_asset_not_u_or_body() {
+        let base_toml = r#"
+name = "t"
+[[site]]
+name = "s1"
+host = "h1"
+rtt_ms = 30.0
+decode = "gpu"
+render = "gpu"
+encode = "gpu"
+cpus = 4
+machine = "om"
+[models.work]
+kind = "fixed"
+ms = 1000.0
+[models.asset]
+kind = "fixed"
+ms = 500.0
+[models.u]
+kind = "fixed"
+ms = 100.0
+[models.body]
+kind = "fixed"
+ms = 200.0
+"#;
+        let s_none: Setting = toml::from_str(base_toml).unwrap();
+        assert!(s_none.validate().is_ok());
+        assert_eq!(s_none.service_scale, None);
+        // absent service_scale must not serialize into resolved.toml
+        assert!(!toml::to_string(&s_none).unwrap().contains("service_scale"));
+
+        let s_hi: Setting = toml::from_str(&format!("service_scale = 1.01\n{base_toml}")).unwrap();
+        assert!(s_hi.validate().is_ok());
+        let s_bad: Setting = toml::from_str(&format!("service_scale = 0.0\n{base_toml}")).unwrap();
+        assert!(s_bad.validate().is_err());
+
+        let m_none = Models::new(&s_none).unwrap();
+        let m_hi = Models::new(&s_hi).unwrap();
+        let seeds = Seeds::new(1);
+        let d0 = m_none.draw_keyed("/p", 0, 0, &seeds);
+        let d1 = m_hi.draw_keyed("/p", 0, 0, &seeds);
+        assert_eq!(d0.times.work, from_ms(1000.0));
+        assert_eq!(d1.times.work, from_ms(1010.0));
+        assert_eq!(d0.times.asset, from_ms(500.0));
+        assert_eq!(d1.times.asset, from_ms(505.0));
+        assert_eq!(d1.times.u, d0.times.u);
+        assert_eq!(d1.times.body, d0.times.body);
+    }
+
+    #[test]
+    fn two_phase_asset_parallel_max_and_rtt_independent_alfu_floor() {
+        let m = AssetTwoPhaseModel {
+            q0: 50.0,
+            e0: 5.0,
+            r1: 2.0,
+            hit_ms: 4.0,
+            iw_mb: 0.0146,
+            c1: 0.5,
+            c2: 0.0,
+            s1: 4.0,
+            s2: 0.0,
+            v0: 10.0,
+            files: HashMap::from([(
+                "/p".to_string(),
+                (
+                    2,
+                    vec![
+                        TwoPhaseFile {
+                            resource: "/shows/a.json".into(),
+                            bytes: 2000,
+                            next: false,
+                            phase: 1,
+                            track: 0,
+                        },
+                        TwoPhaseFile {
+                            resource: "/t0/big.h264".into(),
+                            bytes: 4_000_000,
+                            next: false,
+                            phase: 2,
+                            track: 0,
+                        },
+                        TwoPhaseFile {
+                            resource: "/t1/small.png".into(),
+                            bytes: 200_000,
+                            next: false,
+                            phase: 2,
+                            track: 1,
+                        },
+                        TwoPhaseFile {
+                            resource: "/t1/lazy.png".into(),
+                            bytes: 200_000,
+                            next: false,
+                            phase: 3,
+                            track: 0,
+                        },
+                    ],
+                ),
+            )]),
+        };
+        // No-cache: q0 + 1*p1 + max(t0, t1); t0 (4 MB) dominates t1 (0.2 MB), lazy excluded
+        let d = 60.0;
+        let expected = 50.0 + (5.0 + 2.0 * d) + m.file_ms(4_000_000, d);
+        assert!((m.nocache_ms("/p", 0.0, d) - expected).abs() < 1e-9);
+
+        // Cached: first call misses all 3 non-lazy files and fills cache; second call hits all 3 ->
+        // time = q0 + 1*hit_ms (p1) + max(1*hit_ms, 1*hit_ms) (p2) = 58 ms, INDEPENDENT of RTT!
+        let mut cache = rust_obm::mod_feature::CacheIndex::new(
+            10 << 20,
+            rust_obm::mod_feature::CachePolicy::Lfu,
+        );
+        let (ms1, h1, miss1) = m.cached_ms("/p", 60.0, &mut cache);
+        assert_eq!((h1, miss1), (0, 3));
+        assert!((ms1 - expected).abs() < 1e-9);
+
+        let (ms2_30, h2, miss2) = m.cached_ms("/p", 30.0, &mut cache);
+        let (ms2_60, _, _) = m.cached_ms("/p", 60.0, &mut cache);
+        assert_eq!((h2, miss2), (3, 0));
+        assert!((ms2_30 - 58.0).abs() < 1e-9);
+        assert!((ms2_60 - 58.0).abs() < 1e-9);
     }
 }

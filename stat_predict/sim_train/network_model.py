@@ -21,12 +21,13 @@ from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import nnls
+from scipy.optimize import least_squares, nnls
 
 from data import INCLUDED_DATASETS, REPO_ROOT, classify_run, discover_run_csvs, machine_of_worker
 from show_assets import ShowAssets, catalogue_paths
 
 SMALL_THRESHOLD_BYTES = 100_000
+IW_MB = 0.0146  # 10 MSS = 14.6 KB TCP initial congestion window (RFC 6928)
 N_U_QUANTILES = 1001
 
 _RE_ASSET = re.compile(r"^\[(\d+):(\d+):(\d+)\.(\d+)\]\t\[ASSET\] (added|hit) (\d+) B.*\| (\S+)")
@@ -45,6 +46,135 @@ class NetworkModelResult:
     u_table: pd.DataFrame
     asset_paths: pd.DataFrame
     asset_files: dict[str, list[tuple[int, str, int]]]  # path -> [(bytes, resource, next_seg 0 / 1)]
+    asset_two_phase: dict[str, float] | None = None
+
+
+def classify_asset_phase_track(res: str, path: str = "") -> tuple[int, str]:
+    """[Honest] Structural classification of an asset resource into (phase, track_group) matching Dana's
+    Experience.dn / DataGet.dn:
+      phase 1 = serial Experience.dn DataGet (show JSON, variant/UI icons, meta/*.json, timelines)
+      phase 2 = parallel per-track DataGet (.h264, .mask, .af, first-frame overlay images)
+    """
+    _ = path
+    if res.startswith("/shows/") or res.endswith(".json"):
+        return (1, "p1")
+    if "/icons/ui/" in res or res.endswith(
+        ("spider_blocker.png", "spider_blocker_on.png", "timeline_warning.png", "leaves.png")
+    ):
+        return (1, "p1")
+    if "/forecaster/" in res:
+        if "/video/" in res:
+            return (2, "fc_video")
+        if "/map/" in res or "map_osm" in res or "map_sketch" in res:
+            return (2, "fc_map")
+        if "/time/" in res or "time_osm" in res:
+            return (2, "fc_time")
+        if "/overlays/" in res or "weather_osm" in res or "weather_sym" in res:
+            return (2, "fc_weather")
+        return (2, "fc_other")
+    if "/forest/" in res:
+        m = re.search(r"(layer\d+)", res)
+        ext = "mask" if res.endswith(".mask") else "vid"
+        return (2, f"for_{m.group(1)}_{ext}" if m else "for_other")
+    if "/f1/" in res:
+        if res.endswith(".h264"):
+            return (2, "f1_drv_vid" if "driver" in res else "f1_main_vid")
+        if "track_bahrain_seg_" in res or "bahrain_track.png" in res:
+            return (2, "f1_track_bg")
+        if "track_bahrain_" in res or "/icons/driver_" in res:
+            return (2, "f1_track_drv")
+        return (2, "f1_other")
+    if "/avoid/" in res:
+        return (2, "sp_vid" if res.endswith(".h264") else "sp_overlay")
+    return (2, "other")
+
+
+def assign_path_file_phases(
+    files: list[tuple[int, str, int]], path: str = ""
+) -> list[tuple[int, str, int, int, str]]:
+    """[Honest] Assign (bytes, resource, next, phase, track) to every file of a path while
+    PRESERVING the exact input row order (so Alfu/Alru cache insertion order stays byte-identical):
+      next=1  -> phase=0, track=""   (next-segment prefetch: fills Alfu, 0 asset time)
+      phase=1 -> track="p1"          (serial Phase 1)
+      phase=2 -> track="<track_id>"  (parallel Phase 2 across tracks, serial within track)
+      phase=3 -> track=""            (lazy late-frame image in anim_img track: fills Alfu, 0 asset time)
+    """
+    p2_groups: dict[str, list[tuple[int, str]]] = {}
+    res_meta: dict[str, tuple[int, str]] = {}
+    for b, res, nx in files:
+        if nx:
+            continue
+        ph, tg = classify_asset_phase_track(res, path)
+        if ph == 1:
+            res_meta[res] = (1, "p1")
+        else:
+            p2_groups.setdefault(tg, []).append((b, res))
+
+    for tg in sorted(p2_groups):
+        items = p2_groups[tg]
+        afs = [(b, r) for b, r in items if r.endswith(".af")]
+        imgs = [(b, r) for b, r in items if not r.endswith(".af")]
+        if afs and imgs:
+            by_dir: dict[str, list[tuple[int, str]]] = {}
+            for b, r in imgs:
+                by_dir.setdefault(str(Path(r).parent), []).append((b, r))
+            for i_d, (_dk, lst) in enumerate(sorted(by_dir.items())):
+                lst_s = sorted(lst, key=lambda x: x[1])
+                trk = f"{tg}_{i_d}"
+                if i_d == 0:
+                    for _, r in afs:
+                        res_meta[r] = (2, trk)
+                res_meta[lst_s[0][1]] = (2, trk)
+                for _, r in lst_s[1:]:
+                    res_meta[r] = (3, "")
+        else:
+            for _, r in items:
+                res_meta[r] = (2, tg)
+
+    return [
+        (b, res, 1, 0, "") if nx else (b, res, 0, res_meta[res][0], res_meta[res][1])
+        for b, res, nx in files
+    ]
+
+
+def predict_two_phase_file_ms(bytes_sz: int, d: float, p: dict[str, float]) -> float:
+    """[Honest] Deterministic A-1 per-file fetch time (ms):
+    e0 + r1*d + [MB > IW] * ((c1*d + c2*d^2)*log2(1 + MB/IW) + (s1*d + s2*d^2)*sqrt(MB) + v0*MB).
+    """
+    mb = bytes_sz / 1e6
+    t = p["e0_ms"] + p["r1_rtt"] * d
+    if mb > IW_MB:
+        l2 = float(np.log2(1.0 + mb / IW_MB))
+        sq = float(np.sqrt(mb))
+        t += (
+            (p["c1_rtt"] * d + p["c2_rtt2"] * d * d) * l2
+            + (p["s1_rtt"] * d + p["s2_rtt2"] * d * d) * sq
+            + p["v0_ms_per_mb"] * mb
+        )
+    return t
+
+
+def predict_two_phase_asset_ms(
+    n_p1_miss: float,
+    n_p1_hit: float,
+    tracks_miss: dict[str, list[int]],
+    tracks_hit: dict[str, int],
+    d: float,
+    p: dict[str, float],
+) -> float:
+    """[Honest] Deterministic A-1 asset time (ms): Phase 1 serial + Phase 2 max across tracks, q1_rtt = 0."""
+    t = p["q0_ms"] + n_p1_miss * (p["e0_ms"] + p["r1_rtt"] * d) + n_p1_hit * p["hit_ms"]
+    all_trks = set(tracks_miss) | set(tracks_hit)
+    if not all_trks:
+        return t
+    p2 = 0.0
+    for trk in all_trks:
+        tt = tracks_hit.get(trk, 0) * p["hit_ms"]
+        for b in tracks_miss.get(trk, ()):
+            tt += predict_two_phase_file_ms(b, d, p)
+        if tt > p2:
+            p2 = tt
+    return t + p2
 
 
 def _is_psc_path(path: str) -> bool:
@@ -166,6 +296,7 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
     nxt: dict[str, dict[str, int]] = {}
     dups: dict[str, list[int]] = {}
     reqs: list[tuple] = []
+    reqs_2p: list[tuple] = []  # (rtt, split, n_p1_miss, n_p1_hit, tracks_miss_bytes, tracks_hit_n, asset_ms)
     for log_f, rtt, split in logs:
         for req in parse_asset_requests(log_f):
             p = req["path"]
@@ -173,6 +304,9 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
             asks: list[str] = []
             n_miss = n_hit = 0
             vmb = 0.0
+            n_p1_m = n_p1_h = 0
+            tr_raw_m: dict[str, list[tuple[int, str]]] = {}
+            tr_h: dict[str, int] = {}
             for kind, b, res, t, after in req["items"]:
                 if not belongs(p, res):
                     continue
@@ -182,14 +316,38 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
                 o[res] = max(o.get(res, 0), b)
                 if not after:
                     asks.append(res)
+                    ph, tg = classify_asset_phase_track(res, p)
                     if kind == "added":
                         n_miss += 1
                         vmb += b / 1e6 if b >= SMALL_THRESHOLD_BYTES else 0.0
+                        if ph == 1:
+                            n_p1_m += 1
+                        else:
+                            tr_raw_m.setdefault(tg, []).append((b, res))
                     else:
                         n_hit += 1
+                        if ph == 1:
+                            n_p1_h += 1
+                        else:
+                            tr_h[tg] = tr_h.get(tg, 0) + 1
             dups.setdefault(p, []).append(len(asks) - len(set(asks)))
             if req["asset_ms"] is not None:
                 reqs.append((rtt, split, n_miss, n_hit, vmb, float(req["asset_ms"])))
+                tr_m_bytes: dict[str, list[int]] = {}
+                for tg, items in tr_raw_m.items():
+                    afs = [b for b, r in items if r.endswith(".af")]
+                    imgs = [(b, r) for b, r in items if not r.endswith(".af")]
+                    if afs and imgs:
+                        by_d: dict[str, list[tuple[int, str]]] = {}
+                        for b, r in imgs:
+                            by_d.setdefault(str(Path(r).parent), []).append((b, r))
+                        for i_d, (_dk, lst) in enumerate(sorted(by_d.items())):
+                            lst_s = sorted(lst, key=lambda x: x[1])
+                            trk = f"{tg}_{i_d}"
+                            tr_m_bytes[trk] = (list(afs) if i_d == 0 else []) + [lst_s[0][0]]
+                    else:
+                        tr_m_bytes[tg] = [b for b, _ in items]
+                reqs_2p.append((rtt, split, n_p1_m, n_p1_h, tr_m_bytes, tr_h, float(req["asset_ms"])))
 
     # Gather median response size (size_bytes) per path across non-PSC runs (streaming per CSV)
     resp_lists: dict[str, list[int]] = {}
@@ -230,7 +388,9 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
         columns=["path", "n_small", "n_dup", "small_bytes", "n_video", "video_bytes", "resp_bytes", "n_next", "next_bytes"],
     )
     catalog_df.attrs["resp_measured"] = resp_med  # add_derived_paths' size rule learns from MEASURED sizes only
-    return catalog_df, path_files, pd.DataFrame(reqs, columns=["rtt", "split", "n_miss", "n_hit", "video_MB", "asset_ms"])
+    cache_reqs_df = pd.DataFrame(reqs, columns=["rtt", "split", "n_miss", "n_hit", "video_MB", "asset_ms"])
+    cache_reqs_df.attrs["reqs_2p"] = reqs_2p
+    return catalog_df, path_files, cache_reqs_df
 
 
 def load_mct_none_network_dataset(stat_root: Path, asset_paths_df: pd.DataFrame) -> pd.DataFrame:
@@ -315,6 +475,87 @@ def fit_asset_params(df: pd.DataFrame, cache_reqs: pd.DataFrame) -> dict[str, fl
         "sigma_log": sigma_log,
         "n_cache_reqs": int(len(cache_reqs)),
     }
+
+
+def fit_asset_two_phase(
+    df: pd.DataFrame,
+    reqs_2p: list[tuple],
+    asset_files: dict[str, list[tuple[int, str, int]]],
+    asset_paths_df: pd.DataFrame,
+) -> dict[str, float]:
+    """[Honest] Deterministic A-1 two-phase asset fit (Phase 1 serial + Phase 2 parallel track-max,
+    TCP slow-start log2 + AIMD sqrt + linear MB, q1_rtt = 0, NO stochastic spread).
+    Jointly fits on (1) train mct_none grouped by (path, d), (2) per-RTT no-cache means (anchors d=0..200
+    and keeps d=30 / d=60 unbiased for E4c), and (3) train Alfu cache-run requests.
+    """
+    ndup_map = dict(zip(asset_paths_df["path"], asset_paths_df["n_dup"]))
+    pinfo: dict[str, tuple[int, float, dict[str, list[int]]]] = {}
+    for p, flist in asset_files.items():
+        assigned = assign_path_file_phases(flist, p)
+        n_p1 = sum(1 for _, _, nx, ph, _ in assigned if nx == 0 and ph == 1)
+        trks: dict[str, list[int]] = {}
+        for b, _, nx, ph, trk in assigned:
+            if nx == 0 and ph == 2:
+                trks.setdefault(trk, []).append(b)
+        pinfo[p] = (n_p1, float(ndup_map.get(p, 0.0)), trks)
+
+    sub = df.dropna(subset=["asset_ms", "d", "path"])
+    nc_grp: dict[tuple[str, float], list[float]] = {}
+    rtt_rows: dict[float, list[tuple[str, float]]] = {}
+    for r in sub.itertuples(index=False):
+        if r.path not in pinfo:
+            continue
+        d = float(r.d)
+        y = float(r.asset_ms)
+        nc_grp.setdefault((r.path, d), []).append(y)
+        rtt_rows.setdefault(d, []).append((r.path, y))
+    nc_items = [(p, d, float(np.mean(ys)), float(np.sqrt(len(ys)))) for (p, d), ys in nc_grp.items()]
+    rtt_anchors = [
+        (d, items, float(np.mean([y for _, y in items])), float(np.sqrt(NOCACHE_MEAN_WEIGHT)))
+        for d, items in sorted(rtt_rows.items())
+    ]
+
+    # Deterministic even subsample of train Alfu requests (keeps fit fast and reproducible)
+    tr_2p = [r for r in reqs_2p if r[1] == "train"]
+    step = max(1, len(tr_2p) // 4000)
+    af_sub = tr_2p[::step]
+    # Per-RTT mean of Alfu requests as a CONSTANT denominator (never divide by noisy per-request y,
+    # which biases least-squares toward the harmonic mean E[y]*(1 - CV^2) ~ -6..9%!)
+    af_rtt_ys: dict[float, list[float]] = {}
+    for r in af_sub:
+        af_rtt_ys.setdefault(float(r[0]), []).append(float(r[6]))
+    af_rtt_mean = {d: max(float(np.mean(ys)), 100.0) for d, ys in af_rtt_ys.items()}
+
+    keys = ["q0_ms", "e0_ms", "r1_rtt", "hit_ms", "c1_rtt", "c2_rtt2", "s1_rtt", "s2_rtt2", "v0_ms_per_mb"]
+    x0 = np.array([80.0, 5.0, 2.2, 4.0, 0.4, 0.001, 4.5, 0.02, 5.0], dtype=np.float64)
+    lb = np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    ub = np.array([300.0, 25.0, 3.0, 30.0, 5.0, 0.1, 25.0, 0.2, 100.0], dtype=np.float64)
+
+    def unpack(x: np.ndarray) -> dict[str, float]:
+        return {k: float(v) for k, v in zip(keys, x)}
+
+    def resid(x: np.ndarray) -> np.ndarray:
+        pr = unpack(x)
+        res: list[float] = []
+        pred_cache: dict[tuple[str, float], float] = {}
+        for p, d, y_mean, w in nc_items:
+            n_p1, n_dup, trks = pinfo[p]
+            # Without an asset cache, duplicate asks are re-fetched over the network (Phase 1 serial)
+            yhat = predict_two_phase_asset_ms(n_p1 + n_dup, 0.0, trks, {}, d, pr)
+            pred_cache[(p, d)] = yhat
+            res.append(w * (yhat - y_mean) / max(y_mean, 100.0))
+        for d, items, y_mean, w in rtt_anchors:
+            mean_hat = float(np.mean([pred_cache[(p, d)] for p, _ in items]))
+            res.append(w * (mean_hat - y_mean) / max(y_mean, 100.0))
+        for rtt, _sp, n_p1_m, n_p1_h, tr_m, tr_h, y in af_sub:
+            yhat = predict_two_phase_asset_ms(n_p1_m, n_p1_h, tr_m, tr_h, rtt, pr)
+            res.append(0.5 * (yhat - y) / af_rtt_mean[float(rtt)])
+        return np.array(res, dtype=np.float64)
+
+    sol = least_squares(resid, x0, bounds=(lb, ub), max_nfev=100)
+    out = unpack(sol.x)
+    out["iw_mb"] = IW_MB
+    return out
 
 
 def fit_legs_rtt(df: pd.DataFrame) -> dict[str, float]:
@@ -498,6 +739,9 @@ def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFram
     tr_net = net_df[net_df["split"] == "train"].copy()
 
     asset_params = fit_asset_params(tr_net, cache_reqs[cache_reqs["split"] == "train"])
+    asset_two_phase = fit_asset_two_phase(
+        tr_net, cache_reqs.attrs.get("reqs_2p", []), asset_files, asset_paths_df
+    )
     legs_params = fit_legs_rtt(tr_net)
     body_params = fit_body_params(tr_net)
     u_table = build_u_table(tr_net, legs_params["total_rtt"])
@@ -513,6 +757,7 @@ def fit_network_models(stat_root: Path) -> tuple[NetworkModelResult, pd.DataFram
         u_table=u_table,
         asset_paths=asset_paths_df,
         asset_files=asset_files,
+        asset_two_phase=asset_two_phase,
     )
     return result, net_df
 
@@ -525,14 +770,14 @@ def export_network_models(out_dir: Path, net: NetworkModelResult) -> None:
     #    source = observed (site logs) / derived (show spec, ticket 05))
     net.asset_paths.to_csv(out_dir / "asset_paths.csv", index=False)
 
-    # 2. asset_files.csv (path_idx, resource, bytes, next) — per-file list for the Alfu cache simulation;
-    #    next = 1: next-segment file (fills the cache during the render, no asset time). path_idx = row in asset_paths.csv.
+    # 2. asset_files.csv (path_idx, resource, bytes, next, phase, track) — per-file list for Alfu & two_phase A-1;
+    #    next = 1: next-segment file (fills cache, 0 asset time); phase = 1 serial, 2 parallel track, 3 lazy late-frame.
     file_rows = [
-        {"path_idx": idx, "resource": res, "bytes": b, "next": nx}
+        {"path_idx": idx, "resource": res, "bytes": b, "next": nx, "phase": ph, "track": trk}
         for idx, p in enumerate(net.asset_paths["path"].values)
-        for b, res, nx in net.asset_files[p]
+        for b, res, nx, ph, trk in assign_path_file_phases(net.asset_files[p], p)
     ]
-    pd.DataFrame(file_rows, columns=["path_idx", "resource", "bytes", "next"]).to_csv(
+    pd.DataFrame(file_rows, columns=["path_idx", "resource", "bytes", "next", "phase", "track"]).to_csv(
         out_dir / "asset_files.csv", index=False
     )
 
@@ -571,4 +816,23 @@ def export_network_models(out_dir: Path, net: NetworkModelResult) -> None:
         f"b_rtt_per_mb = {bp['b_rtt_per_mb']:.6f}",
         "",
     ]
+    if net.asset_two_phase is not None:
+        tp = net.asset_two_phase
+        toml_lines.extend(
+            [
+                "[asset_two_phase]",
+                "# Deterministic A-1: Phase 1 serial + Phase 2 max across parallel tracks, TCP slow-start (log2) + AIMD (sqrt), q1_rtt = 0",
+                f"q0_ms = {tp['q0_ms']:.6f}",
+                f"e0_ms = {tp['e0_ms']:.6f}",
+                f"r1_rtt = {tp['r1_rtt']:.6f}",
+                f"hit_ms = {tp['hit_ms']:.6f}",
+                f"iw_mb = {tp['iw_mb']:.6f}",
+                f"c1_rtt = {tp['c1_rtt']:.6f}",
+                f"c2_rtt2 = {tp['c2_rtt2']:.8f}",
+                f"s1_rtt = {tp['s1_rtt']:.6f}",
+                f"s2_rtt2 = {tp['s2_rtt2']:.8f}",
+                f"v0_ms_per_mb = {tp['v0_ms_per_mb']:.6f}",
+                "",
+            ]
+        )
     (out_dir / "network.toml").write_text("\n".join(toml_lines))

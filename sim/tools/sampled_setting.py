@@ -23,6 +23,8 @@ def main():
     ap.add_argument('--hit-file-ms', type=float, default=0.0, help='Alfu: cost of an asset-cache hit file (ms)')
     ap.add_argument('--psc', action='store_true', help='add the [models.psc] slot (ticket 09; psc_offset.csv + psc_sub_bytes.csv, model dir else sim/model)')
     ap.add_argument('--client-ms', type=int, default=600000, help='gateway / client timeout -> 504 (seq_bench --timeout 600)')
+    ap.add_argument('--service-scale', type=float, default=None, help='optional multiplier on drawn site service (work + asset) for D184 +-1%% band')
+    ap.add_argument('--asset-kind', choices=('mechanistic', 'two_phase'), default='mechanistic', help='asset model slot kind (default: mechanistic)')
     a = ap.parse_args()
     md = a.model_dir
     with open(os.path.join(md, 'network.toml'), 'rb') as f:
@@ -33,6 +35,8 @@ def main():
     btag = 'coloc' if a.beta is None else f'b{a.beta:g}'
     name = a.name or tomllib.loads(text)['name'] + f'_sampled_{btag}'
     text = re.sub(r'(?m)^name = .*$', f'name = "{name}"', text, count=1)
+    if a.service_scale is not None:
+        text = re.sub(r'(?m)^name = .*$', f'name = "{name}"\nservice_scale = {a.service_scale:g}', text, count=1)
     if a.beta is not None:
         text = re.sub(r'(?m)^beta = .*$', f'beta = {a.beta}', text, count=1)
     coloc = '' if a.beta is not None else f'coloc = "{md}/coloc.csv"\n'
@@ -52,6 +56,7 @@ def main():
     text = re.sub(r'(?m)^head = .*$', f'head = {legs["head_rtt"]}', text, count=1)
     text = re.sub(r'(?m)^# from (.*)$', rf'# SAMPLED (sim/tools/sampled_setting.py) from {a.inp}; sites from \1', text, count=1)
     timeouts = '' if re.search(r'(?m)^\[timeouts\]', text) else f'[timeouts]\nclient_ms = {a.client_ms}\n\n'
+    asset_hit = f'hit_file_ms = {a.hit_file_ms}\n' if a.asset_kind == 'mechanistic' else ''
     slots = timeouts + f'''
 [models.work]
 kind = "sampled"
@@ -64,12 +69,11 @@ offset_layout = "{md}/offset_layout.csv"
 offset_view = "{md}/offset_view.csv"
 {coloc}
 [models.asset]
-kind = "mechanistic"
+kind = "{a.asset_kind}"
 network = "{md}/network.toml"
 paths = "{md}/asset_paths.csv"
 files = "{md}/asset_files.csv"
-hit_file_ms = {a.hit_file_ms}
-
+{asset_hit}
 [models.body]
 kind = "mechanistic"
 network = "{md}/network.toml"

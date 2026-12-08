@@ -670,7 +670,10 @@ class TestExportedModelArtifacts(unittest.TestCase):
 
         # Companion asset_files.csv must match asset_paths.csv counts and bounds
         af = pd.read_csv(self.MODEL_DIR / "asset_files.csv")
-        self.assertEqual(list(af.columns), ["path_idx", "resource", "bytes", "next"])
+        self.assertIn(
+            list(af.columns),
+            (["path_idx", "resource", "bytes", "next"], ["path_idx", "resource", "bytes", "next", "phase", "track"]),
+        )
         self.assertEqual(int(af["path_idx"].min()), 0)
         self.assertEqual(int(af["path_idx"].max()), len(df) - 1)
         counts = af[af["next"] == 0].groupby("path_idx").size()
@@ -702,6 +705,90 @@ class TestExportedModelArtifacts(unittest.TestCase):
         txt = (self.MODEL_DIR / "report.txt").read_text()
         for tok in ("gpu", "llvm", "cpu", "p50", "p90", "p99", "b_cpu", "heat_g"):
             self.assertIn(tok, txt)
+
+
+class TestTwoPhaseAsset(unittest.TestCase):
+    """Deterministic A-1: Phase 1 serial + Phase 2 parallel track-max, TCP slow-start/AIMD, q1_rtt = 0."""
+
+    def test_phase_and_track_assignment_with_lazy_forecast_pngs(self):
+        from network_model import assign_path_file_phases
+
+        files = [
+            (3700, "/shows/forecast.json", 0),
+            (2000, "/assets/forecaster/icons/ui/map_toggle.png", 0),
+            (9900, "/assets/forecaster/meta/weather_osm_seg_0_10.af", 0),
+            (290000, "/assets/forecaster/overlays/tuesday/rainfall/1400.png", 0),
+            (291000, "/assets/forecaster/overlays/tuesday/rainfall/1500.png", 0),
+            (120000, "/assets/forecaster/overlays/tuesday/cloud/1400.png", 0),
+            (121000, "/assets/forecaster/overlays/tuesday/cloud/1500.png", 0),
+            (700000, "/assets/forecaster/video/presenter1080p_seg_0_10.h264", 0),
+            (710000, "/assets/forecaster/video/presenter1080p_seg_10_20.h264", 1),
+        ]
+        assigned = {res: (nx, ph, trk) for _, res, nx, ph, trk in assign_path_file_phases(files)}
+        self.assertEqual(assigned["/shows/forecast.json"], (0, 1, "p1"))
+        self.assertEqual(assigned["/assets/forecaster/icons/ui/map_toggle.png"], (0, 1, "p1"))
+        self.assertEqual(assigned["/assets/forecaster/video/presenter1080p_seg_0_10.h264"], (0, 2, "fc_video"))
+        self.assertEqual(assigned["/assets/forecaster/video/presenter1080p_seg_10_20.h264"], (1, 0, ""))
+        # First image per overlay dir is Phase 2; later timestamps are Phase 3 (lazy)
+        self.assertEqual(assigned["/assets/forecaster/overlays/tuesday/cloud/1400.png"][1], 2)
+        self.assertEqual(assigned["/assets/forecaster/overlays/tuesday/cloud/1500.png"][1], 3)
+        self.assertEqual(assigned["/assets/forecaster/overlays/tuesday/rainfall/1400.png"][1], 2)
+        self.assertEqual(assigned["/assets/forecaster/overlays/tuesday/rainfall/1500.png"][1], 3)
+
+    def test_synthetic_parameter_recovery(self):
+        from network_model import fit_asset_two_phase, predict_two_phase_asset_ms
+
+        true_p = {
+            "q0_ms": 60.0,
+            "e0_ms": 6.0,
+            "r1_rtt": 2.2,
+            "hit_ms": 4.0,
+            "c1_rtt": 0.4,
+            "c2_rtt2": 0.002,
+            "s1_rtt": 4.0,
+            "s2_rtt2": 0.015,
+            "v0_ms_per_mb": 5.0,
+        }
+        # Two synthetic paths with different Phase-1 counts and Phase-2 parallel tracks
+        asset_files = {
+            "p_a": [
+                (2000, "/shows/f1.json", 0),
+                (2000, "/assets/f1/meta/race.json", 0),
+                (8_000_000, "/assets/f1/video/race_seg_0_10.h264", 0),
+                (250_000, "/assets/f1/tracks/bahrain_track.png", 0),
+            ],
+            "p_b": [
+                (2000, "/shows/forecast.json", 0),
+                (2000, "/assets/forecaster/meta/a.json", 0),
+                (2000, "/assets/forecaster/meta/b.json", 0),
+                (2000, "/assets/forecaster/meta/c.json", 0),
+                (1_000_000, "/assets/forecaster/video/p_seg_0_10.h264", 0),
+                (500_000, "/assets/forecaster/map/0.jpg", 0),
+            ],
+        }
+        ap_df = pd.DataFrame([{"path": "p_a", "n_dup": 1.0}, {"path": "p_b", "n_dup": 0.0}])
+        nc_rows, reqs_2p = [], []
+        for d in (0.0, 10.0, 30.0, 60.0, 100.0, 200.0):
+            for p, np1, ndup, trks in [
+                ("p_a", 2, 1.0, {"f1_main_vid": [8_000_000], "f1_track_bg": [250_000]}),
+                ("p_b", 4, 0.0, {"fc_video": [1_000_000], "fc_map": [500_000]}),
+            ]:
+                y = predict_two_phase_asset_ms(np1 + ndup, 0.0, trks, {}, d, true_p)
+                nc_rows.append({"path": p, "d": d, "asset_ms": y})
+            # 0-miss Alfu request (identifies q0_ms and hit_ms cleanly, independent of d!)
+            for nh in (0, 5):
+                y0 = predict_two_phase_asset_ms(0, nh, {}, {}, d, true_p)
+                reqs_2p.append((d, "train", 0, nh, {}, {}, y0))
+        fit = fit_asset_two_phase(pd.DataFrame(nc_rows), reqs_2p, asset_files, ap_df)
+        self.assertAlmostEqual(fit["q0_ms"], true_p["q0_ms"], delta=1.5)
+        self.assertAlmostEqual(fit["r1_rtt"], true_p["r1_rtt"], delta=0.05)
+        self.assertAlmostEqual(fit["hit_ms"], true_p["hit_ms"], delta=0.5)
+        # Check prediction accuracy across all synthetic points
+        for r in nc_rows:
+            trks = {"f1_main_vid": [8_000_000], "f1_track_bg": [250_000]} if r["path"] == "p_a" else {"fc_video": [1_000_000], "fc_map": [500_000]}
+            np1, ndup = (2, 1.0) if r["path"] == "p_a" else (4, 0.0)
+            yhat = predict_two_phase_asset_ms(np1 + ndup, 0.0, trks, {}, r["d"], fit)
+            self.assertAlmostEqual(yhat, r["asset_ms"], delta=max(2.0, 0.01 * r["asset_ms"]))
 
 
 if __name__ == "__main__":
