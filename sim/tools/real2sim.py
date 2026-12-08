@@ -70,6 +70,12 @@ def main():
                 pm = re.match(r'Prefetch ON: window ([0-9.]+) s, hold ([0-9.]+) s', line)
                 if pm:  # v2 ticket 06 (OBM_PREFETCH_WINDOW_S / _HOLD_S)
                     setup.update(prefetch_window_s=float(pm[1]), prefetch_hold_s=float(pm[2]))
+                ps = re.match(r'PSC ON: (\d+) Mi?B (\w+), step rule start ([0-9.]+) s step ([0-9.]+) s, thr (\d+), window ([0-9.]+) s', line)
+                if line.startswith('PSC ON'):  # v2 ticket 09 (OBM_PSC_*; cuts / cost model = image defaults)
+                    if not ps:
+                        sys.exit(f'{main_log}: cannot parse PSC settings (old pick rule? D108): {line.strip()}')
+                    setup.update(psc_mib=int(ps[1]), psc_policy=ps[2], psc_heavy_s=float(ps[3]), psc_step_s=float(ps[4]),
+                                 psc_thr=int(ps[5]), psc_window_s=float(ps[6]))
     if not sites:
         sys.exit(f'no "Offload site:" lines in {main_log}')
     site_log = f"{base}_site_{sites[0]['name']}.log"

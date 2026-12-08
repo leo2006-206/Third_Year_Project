@@ -21,6 +21,7 @@ def main():
     ap.add_argument('--model-dir', default='sim/model')
     ap.add_argument('--features', default='stat_predict/features.csv')
     ap.add_argument('--hit-file-ms', type=float, default=0.0, help='Alfu: cost of an asset-cache hit file (ms)')
+    ap.add_argument('--psc', action='store_true', help='add the [models.psc] slot (ticket 09; psc_offset.csv + psc_sub_bytes.csv, model dir else sim/model)')
     ap.add_argument('--client-ms', type=int, default=600000, help='gateway / client timeout -> 504 (seq_bench --timeout 600)')
     a = ap.parse_args()
     md = a.model_dir
@@ -77,6 +78,19 @@ paths = "{md}/asset_paths.csv"
 [models.u]
 kind = "table"
 table = "{md}/u_table.csv"
+'''
+    if a.psc:
+        # PSC files: fit on the PSC runs only (ticket 08 / 09), never on the work training data -> a trainonly
+        # model dir without them uses sim/model's (NOT out-of-sample for the PSC runs: say so in validation)
+        pd = md if os.path.exists(os.path.join(md, 'psc_offset.csv')) else 'sim/model'
+        with open(os.path.join(pd, 'psc_sub.toml'), 'rb') as f:
+            ratio = tomllib.load(f)['psc']['sub_ratio']
+        slots += f'''
+[models.psc]
+kind = "table"
+offset = "{pd}/psc_offset.csv"
+sub_bytes = "{pd}/psc_sub_bytes.csv"
+sub_ratio = {ratio}
 '''
     # slots go before the first [[site]] (TOML: plain tables must not follow the array tables' keys ambiguously)
     i = text.find('[[site]]')

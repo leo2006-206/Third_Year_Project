@@ -27,6 +27,18 @@
 //! - body `mechanistic`: network.toml [body]: (a0 + a_rtt x RTT) + (b0 + b_rtt x RTT) x resp MB.
 //! - u `table`: `table` (u_table.csv): quantile draw at the site RTT, linear between the two
 //!   nearest table RTTs (clamped outside).
+//! - psc (v2 ticket 09, only with PSC on): the real request itself renders the PSC pair `<k>*<n>` or
+//!   rebuild `<k>+<n>`. Work: pair = full `<n>` decode + render + encode + sub `<k>` encode, x the full's
+//!   seg_frac (= CostPredictor::predict_pair); rebuild = the `<k>+<n>` features row; both through the
+//!   work slot's stage x factor model, x psc OFFSET(kind, site tier) INSTEAD of the D167 path offset
+//!   (ticket 08, sim/model/psc_offset.csv), x the same within-path residual draw as a plain render of
+//!   the request (CRN). Asset / U / body / size = the full path's (D180: a rebuild fetches the full
+//!   asset list; the viewer gets the full). The sub crosses the network once, sub MB x (b0 + b_rtt RTT)
+//!   (body per-MB term; 0 with a fixed body slot): a rebuild pushes it over the request leg (story 13),
+//!   a pair's reply carries full + sub so its body is longer (real fetch_offload reads both before the
+//!   split; 12-08 review A2: rs pair body real 899 ms vs full-only 640 / full + sub 812). Sub size:
+//!   `fixed` `sub_bytes`, or `table` psc_sub_bytes.csv (median measured bytes per store key) else
+//!   `sub_ratio` x the full's response bytes.
 
 use crate::config::{Setting, Slot};
 use crate::csvio::Table;
@@ -647,6 +659,107 @@ fn refuse(slot_name: &str, k: &str) -> String {
     }
 }
 
+/// What the real request renders through the PSC (ticket 09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PscRender {
+    Pair,
+    Rebuild,
+}
+
+impl PscRender {
+    pub fn name(self) -> &'static str {
+        match self {
+            PscRender::Pair => "pair",
+            PscRender::Rebuild => "rebuild",
+        }
+    }
+}
+
+/// A PSC render of one request: kind, cut k, and the store key of its sub.
+#[derive(Debug, Clone)]
+pub struct PscJob {
+    pub kind: PscRender,
+    pub k: u32,
+    /// The path sent to the site (and priced by the LB): `<k>*<n>` / `<k>+<n>`.
+    pub render: String,
+    pub key: String,
+    pub sub_bytes: u64,
+}
+
+/// `path` with its count token (10th '/' part) replaced (sim_train psc_offset.with_count).
+pub fn with_count(path: &str, token: &str) -> String {
+    let mut p: Vec<&str> = path.split('/').collect();
+    if p.len() > 10 {
+        p[10] = token;
+    }
+    p.join("/")
+}
+
+/// The [models.psc] slot.
+struct PscModel {
+    /// (kind, tier) -> work offset (psc_offset.csv); empty = 1.0 (fixed kind).
+    offsets: HashMap<(String, String), f64>,
+    /// Store key -> sub bytes (psc_sub_bytes.csv); fixed kind: `fixed_sub`.
+    sub: HashMap<String, u64>,
+    fixed_sub: Option<u64>,
+    sub_ratio: f64,
+}
+
+impl PscModel {
+    fn load(slot: &Slot, setting: &Setting) -> Result<Self, String> {
+        match slot.kind.as_str() {
+            "fixed" => Ok(PscModel {
+                offsets: HashMap::new(),
+                sub: HashMap::new(),
+                fixed_sub: Some(param_num("psc", slot, "sub_bytes")?.round() as u64),
+                sub_ratio: 0.0,
+            }),
+            "table" => {
+                let op = param_str("psc", slot, "offset")?;
+                let t = Table::read(Path::new(op))?;
+                let mut offsets = HashMap::new();
+                for r in 0..t.rows.len() {
+                    let f = t.f64(r, "factor")?;
+                    if !(f > 0.0 && f.is_finite()) {
+                        return Err(format!("{op}: row {r}: factor {f} must be > 0"));
+                    }
+                    offsets.insert(
+                        (t.str(r, "kind")?.to_string(), t.str(r, "tier")?.to_string()),
+                        f,
+                    );
+                }
+                // every site tier needs both offsets (never a silent 1.0)
+                for st in &setting.site {
+                    let tr = tier(&st.decode, &st.render);
+                    for k in ["pair", "rebuild"] {
+                        if !offsets.contains_key(&(k.to_string(), tr.clone())) {
+                            return Err(format!(
+                                "{op}: no {k} offset for tier '{tr}' (site '{}')",
+                                st.name
+                            ));
+                        }
+                    }
+                }
+                let sp = param_str("psc", slot, "sub_bytes")?;
+                let t = Table::read(Path::new(sp))?;
+                let mut sub = HashMap::new();
+                for r in 0..t.rows.len() {
+                    sub.insert(t.str(r, "key")?.to_string(), t.u64(r, "bytes")?);
+                }
+                Ok(PscModel {
+                    offsets,
+                    sub,
+                    fixed_sub: None,
+                    sub_ratio: param_num("psc", slot, "sub_ratio")?,
+                })
+            }
+            k => Err(format!(
+                "model slot 'psc': unknown kind '{k}' (fixed | table)"
+            )),
+        }
+    }
+}
+
 pub struct Models {
     work: WorkKind,
     asset: AssetKind,
@@ -656,6 +769,7 @@ pub struct Models {
     paths: Option<HashMap<String, PathAssets>>,
     rtt: Vec<f64>,
     hit: f64,
+    psc: Option<PscModel>,
 }
 
 impl Models {
@@ -732,12 +846,107 @@ impl Models {
             paths: paths.map(|p| p.1.0),
             rtt: setting.site.iter().map(|s| s.rtt_ms).collect(),
             hit,
+            psc: match &m.psc {
+                None => None,
+                Some(slot) => Some(PscModel::load(slot, setting)?),
+            },
         })
     }
 
     /// Segment-cache hit time at main (ms).
     pub fn hit_ms(&self) -> f64 {
         self.hit
+    }
+
+    /// PSC on: the setting needs a [models.psc] slot (never invent sub sizes / pair work).
+    pub fn check_psc(&self) -> Result<(), String> {
+        match self.psc {
+            Some(_) => Ok(()),
+            None => Err("psc on (psc_mib > 0): the sim setting needs a [models.psc] slot (table: offset = sim/model/psc_offset.csv, sub_bytes = sim/model/psc_sub_bytes.csv, sub_ratio)".into()),
+        }
+    }
+
+    /// Bytes of the sub stored under `key` (cut of `full`): measured per key, else sub_ratio x the
+    /// full's response bytes.
+    pub fn psc_sub_bytes(&self, key: &str, full: &str) -> u64 {
+        let p = self.psc.as_ref().expect("check_psc first");
+        if let Some(b) = p.fixed_sub {
+            return b;
+        }
+        if let Some(&b) = p.sub.get(key) {
+            return b;
+        }
+        let full_bytes = self
+            .paths
+            .as_ref()
+            .and_then(|m| m.get(full))
+            .map_or(0, |a| a.resp_bytes);
+        (full_bytes as f64 * p.sub_ratio).round() as u64
+    }
+
+    /// Times of the real request `full` rendered as a PSC pair / rebuild on `site` (see the module
+    /// doc); same draw key as its plain render. Work falls back to the plain full model (x the psc
+    /// offset) when a features row is missing; the bool says so.
+    pub fn draw_psc(
+        &self,
+        full: &str,
+        job: &PscJob,
+        key: u64,
+        site: usize,
+        seeds: &Seeds,
+    ) -> (Drawn, bool) {
+        let mut d = self.draw_keyed(full, key, site, seeds);
+        let mut fallback = false;
+        if let WorkKind::Sampled(w) = &self.work {
+            let st = match job.kind {
+                PscRender::Rebuild if w.rows.contains_key(&job.render) => {
+                    Some(w.stages_ms(&job.render, site))
+                }
+                PscRender::Pair => {
+                    let sub = with_count(full, &job.k.to_string());
+                    w.rows.get(&sub).map(|xs| {
+                        let mut st = w.stages_ms(full, site);
+                        let sf = w.rows[full][w.seg_frac];
+                        let m = &w.site_stages[site][2];
+                        st[2] += (m.a + m.betas.iter().map(|(i, b)| b * xs[*i]).sum::<f64>())
+                            * m.factor
+                            * sf
+                            * 1000.0;
+                        st
+                    })
+                }
+                PscRender::Rebuild => None,
+            };
+            let st = st.unwrap_or_else(|| {
+                fallback = true;
+                w.stages_ms(full, site)
+            });
+            let mean: f64 = st.iter().sum();
+            let mut rng = seeds.keyed("work", key);
+            let p = self.psc.as_ref().expect("check_psc first");
+            let off = p
+                .offsets
+                .get(&(job.kind.name().to_string(), w.site_tier[site].clone()))
+                .copied()
+                .unwrap_or(1.0);
+            let ratio = off * w.residuals[w.site_residual[site]].draw(&mut rng);
+            d.times.work = from_ms(mean * ratio);
+            d.stage_frac = if mean > 0.0 {
+                st.map(|x| x / mean)
+            } else {
+                [0.0; 3]
+            };
+        }
+        if let BodyKind::Mech(b) = &self.body {
+            // the sub crosses the network once: a rebuild pushes it with the job (request leg), a pair's
+            // reply carries full + sub and main reads it all before the split (fetch_offload)
+            let sub_ms = job.sub_bytes as f64 / 1e6 * (b.b0 + b.b_rtt * self.rtt[site]);
+            match job.kind {
+                PscRender::Rebuild => d.times.push = from_ms(sub_ms),
+                PscRender::Pair => d.times.body += from_ms(sub_ms),
+            }
+        }
+        (d, fallback)
     }
 
     /// Asset-cache support: a mechanistic asset slot with a `files` list.
@@ -928,6 +1137,7 @@ impl Models {
                 u: from_ms(u),
                 body: from_ms(body),
                 hit: 0,
+                push: 0,
             },
             stage_frac,
             size_bytes: pa.map_or(0, |p| p.resp_bytes),

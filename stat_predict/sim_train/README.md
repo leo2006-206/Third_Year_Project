@@ -28,6 +28,10 @@ python3 stat_predict/sim_train/train.py --all-data
 # 2. Regenerate the hold-out QQ plot from exported sim/model/ files (prints CLI quantile table)
 python3 stat_predict/sim_train/qq_plot.py --model-dir sim/model --out temp/figs/sim_train_qq.png
 
+# 2b. PSC files (v2 tickets 08 / 09; PSC runs only, not the work fit)
+python3 stat_predict/sim_train/psc_offset.py
+python3 stat_predict/sim_train/psc_sub_bytes.py
+
 # 3. Run unit + Seam S4 export contract tests
 python3 -m unittest discover -s stat_predict/sim_train -p 'test_*.py' -v
 ```
@@ -64,6 +68,8 @@ Dependencies: apt Python packages only (`numpy`, `pandas`, `scipy`, `matplotlib`
 | `report.py` | Hold-out distribution report (`sim/model/report.txt`): per-tier work `mean/p50/p90/p99`, subset breakdown (`s2049`, `seed2042_c1`, `seed2042_c2`), network hold-out errors |
 | `qq_plot.py` | 3-panel hold-out QQ figure (`gpu`, `llvm`, `cpu`) following `kb/project/plot.md` (CLI quantile table on stdout + PNG) |
 | `train.py` | End-to-end CLI entry point |
+| `psc_offset.py` | v2 ticket 08: PSC pair / rebuild work offsets per (kind, tier) from `[PSC]` main-log lines matched to CSV rows -> `sim/model/psc_offset.csv` (+ `psc_offset_report.txt`) |
+| `psc_sub_bytes.py` | v2 ticket 09: PSC sub sizes from `[PSC] create ... sub N B` + `stored` lines -> `sim/model/psc_sub_bytes.csv` (median bytes per store key) + `psc_sub.toml` (`sub_ratio` for unseen keys) |
 | `test_sim_train.py` | Synthetic known-answer unit tests (`k_eff`, joint work recovery, mechanistic network recovery, log parser, split hygiene) + Seam S4 exported artifact schema/contract tests |
 
 ## Exported artifacts in `sim/model/`

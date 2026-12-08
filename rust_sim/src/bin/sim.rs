@@ -13,7 +13,7 @@ use rust_sim::models::Models;
 use rust_sim::output::{
     EventLog, ReqInfo, Resolved, RunFiles, seeds_map, write_csv, write_prefetch_csv, write_resolved,
 };
-use rust_sim::policy::{Caches, PolicyRouter};
+use rust_sim::policy::{Caches, PolicyRouter, psc_policy};
 use rust_sim::seed::Seeds;
 use rust_sim::seq::read_seq;
 use std::collections::BTreeMap;
@@ -72,8 +72,13 @@ fn run() -> Result<(), String> {
     let names = setting.site.iter().map(|s| s.name.clone()).collect();
     let mut log = EventLog::open(&files.events, setting.log_level, header, names)?;
 
+    // PSC policy owned here: the router borrows it (its 'creating' guards live across events)
+    let psc = psc_policy(&setup)?;
     let mut router =
         PolicyRouter::new(lb, &models, &seeds, &reqs, caches).with_features(&setup, &setting)?;
+    if let Some(p) = &psc {
+        router = router.with_psc(p, &setup)?;
+    }
     let (coloc, busy) = models.site_coloc(&setting)?;
     let hosts = engine_hosts(&setting, busy.as_ref())?;
     let engine = Engine::new(engine_sites(&setting, &coloc), hosts, jobs);

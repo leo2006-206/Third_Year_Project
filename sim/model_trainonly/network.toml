@@ -4,14 +4,14 @@
 [asset]
 # asset_ms = q0 + q1 * rtt + n_fetch * (e0_ms + r_rtt * rtt) + (video_bytes / 1e6) * (v1 * rtt + v2 * rtt^2)  (D169)
 # n_fetch = own-segment files + dup asks (no cache) + nocache_rtt * rtt; Alfu: q0 + q1 rtt + per MISSED own file (e0 + r_rtt rtt [+ MB video term])
-q0_ms = 57.149102
-q1_rtt = 7.353944
-e0_ms = 5.974989
+q0_ms = 57.150344
+q1_rtt = 7.353922
+e0_ms = 5.974988
 r_rtt = 1.289039
-v1_rtt_per_mb = 0.622579
-v2_rtt2_per_mb = 0.00513121
-nocache_rtt = 11.804256
-sigma_log = 0.255453
+v1_rtt_per_mb = 0.622566
+v2_rtt2_per_mb = 0.00513143
+nocache_rtt = 11.802802
+sigma_log = 0.255422
 
 [legs]
 # non-blocking main <-> site network legs: req_rtt * rtt_ms + head_rtt * rtt_ms = total_rtt * rtt_ms

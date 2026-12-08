@@ -36,6 +36,8 @@ pub struct JobTimes {
     pub body: Time,
     /// Cache hit only: whole time at main.
     pub hit: Time,
+    /// Extra request-leg time (PSC rebuild: the sub pushed with the job, ticket 09); 0 = none.
+    pub push: Time,
 }
 
 /// What a job is (D175 Q4). Seq jobs start as `Real` and become `Follower` when they join a
@@ -458,8 +460,10 @@ impl Engine {
                 self.jobs[j].site = Some(site);
                 self.jobs[j].times = times;
                 self.out[j].select = now;
-                self.sim
-                    .schedule(self.sites[site].leg_req, Event::SiteArrive(j));
+                self.sim.schedule(
+                    self.sites[site].leg_req + self.jobs[j].times.push,
+                    Event::SiteArrive(j),
+                );
                 self.emit(on_trace, "select", j, decision);
                 true
             }

@@ -59,28 +59,22 @@ impl Setup {
                 "setup asks for coalesce: the trace binary replays site rows only (use sim)".into(),
             );
         }
+        if self.psc_mib != 0 {
+            return Err(
+                "setup asks for psc: the trace binary replays site rows only (use sim)".into(),
+            );
+        }
         self.check_supported()
     }
 
-    /// The sim refuses features it does not simulate yet (story 9): a run never silently
-    /// simulates something else.
+    /// Setup checks the sim makes before a run (every v2 feature is simulated since ticket 09;
+    /// settings the real server refuses are refused here too).
     pub fn check_supported(&self) -> Result<(), String> {
-        let mut bad = vec![];
-        if self.psc_mib != 0 {
-            bad.push("psc");
-        }
         if self.segment_cache_mib > 0 && self.bin_cache_lower_mib + self.bin_cache_upper_mib > 0 {
             // real lib_main_state.rs refuses both too: they are the same cache (SegmentCache enum)
             return Err("setup sets segment_cache_mib and bin_cache_*_mib: they are the same cache, pick one".into());
         }
-        if bad.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "setup asks for unsupported feature(s): {} (rust_sim supports LB policies, Slfu / Alfu / bin caches, coalesce, prefetch)",
-                bad.join(", ")
-            ))
-        }
+        Ok(())
     }
 }
 
@@ -201,6 +195,10 @@ pub struct Models {
     /// 4105 sitefix 2037 Slfu hits).
     #[serde(default)]
     pub hit: Option<Slot>,
+    /// PSC pair / rebuild model (v2 ticket 09, required when the setup has psc_mib > 0): `fixed`
+    /// (`sub_bytes`, offset 1) or `table` (`offset` = psc_offset.csv, `sub_bytes` = psc_sub_bytes.csv).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psc: Option<Slot>,
 }
 
 /// Sim setting (where / how the setup runs).

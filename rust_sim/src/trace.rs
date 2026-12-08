@@ -94,6 +94,7 @@ pub fn read_trace(path: &Path, setting: &Setting) -> Result<TraceInput, String> 
                     u: from_ms(u),
                     body: from_ms(t.f64(r, "client_net_ms")?),
                     hit: 0,
+                    push: 0,
                 },
             )
         };

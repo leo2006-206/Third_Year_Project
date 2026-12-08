@@ -10,13 +10,16 @@
 use crate::config::{Setting, Setup};
 use crate::des::Time;
 use crate::engine::{Arrival, Job, JobKind, NewJob, Outcome, Router, Select};
-use crate::models::Models;
+use crate::models::{Models, PscJob, PscRender};
 use crate::output::PrefetchRow;
 use crate::seed::Seeds;
 use crate::seq::SeqReq;
 use rust_obm::cost_lookup::CostLookup;
 use rust_obm::cost_predict::CostPredictor;
-use rust_obm::mod_feature::{Bin, BinCache, BinIndex, CacheIndex, CachePolicy, MergedPrefetch};
+use rust_obm::mod_feature::{
+    Bin, BinCache, BinIndex, CacheIndex, CachePolicy, Creating, CutTable, MergedPrefetch, Plan,
+    PscPolicy,
+};
 use rust_obm::mod_load_balancer::TimesFeedback;
 use rust_obm::mod_load_balancer::config::{Config, Decode, Encode, Render};
 use rust_obm::mod_load_balancer::{
@@ -71,6 +74,88 @@ fn setup_str(setup: &Setup, key: &str, default: &str) -> String {
         Some(toml::Value::String(s)) => s.clone(),
         _ => default.to_string(),
     }
+}
+
+/// A setup number (int or float), None if unset.
+fn setup_num(setup: &Setup, key: &str) -> Result<Option<f64>, String> {
+    match setup.other.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_float()
+            .or_else(|| v.as_integer().map(|i| i as f64))
+            .filter(|x| x.is_finite())
+            .map(Some)
+            .ok_or(format!("setup: {key} must be a number")),
+    }
+}
+
+pub const DEFAULT_PSC_CUTS: &str = "stat_predict/psc_cuts.csv";
+
+/// The PSC policy of the setup (real psc_loader rules, env OBM_PSC_*): None when psc_mib = 0;
+/// psc_heavy_s and psc_step_s required (> 0), psc_thr default 2 (>= 1), psc_window_s default 600
+/// (> 0), psc_pick refused (removed D108), psc_cuts default the image's stat_predict/psc_cuts.csv.
+/// Owned by the caller: the router borrows it (its 'creating' guards live across events).
+pub fn psc_policy(setup: &Setup) -> Result<Option<PscPolicy>, String> {
+    if setup.psc_mib == 0 {
+        return Ok(None);
+    }
+    if setup.other.contains_key("psc_pick") {
+        return Err("setup: psc_pick was removed (D108, the real server refuses it too): the cut is chosen by the step rule (psc_heavy_s + psc_step_s)".into());
+    }
+    let pos = |k: &str| -> Result<f64, String> {
+        match setup_num(setup, k)? {
+            None => Err(format!(
+                "setup: psc_mib is set: {k} is required (> 0), like the real server"
+            )),
+            Some(x) if x > 0.0 => Ok(x),
+            Some(x) => Err(format!("setup: {k} = {x}: expected > 0")),
+        }
+    };
+    let (heavy_s, step_s) = (pos("psc_heavy_s")?, pos("psc_step_s")?);
+    let thr = match setup_num(setup, "psc_thr")? {
+        None => 2,
+        Some(x) if x >= 1.0 && x.fract() == 0.0 => x as usize,
+        Some(x) => return Err(format!("setup: psc_thr = {x}: expected an integer >= 1")),
+    };
+    let window_s = match setup_num(setup, "psc_window_s")? {
+        None => 600.0,
+        Some(x) if x > 0.0 => x,
+        Some(x) => return Err(format!("setup: psc_window_s = {x}: expected > 0")),
+    };
+    let cuts = setup_str(setup, "psc_cuts", DEFAULT_PSC_CUTS);
+    let table = CutTable::load(&cuts).map_err(|e| format!("PSC cut table {cuts}: {e}"))?;
+    Ok(Some(PscPolicy::new(table, heavy_s, step_s, thr, window_s)))
+}
+
+/// PSC state of a run (real lib_main_state Psc): the borrowed policy, the store (storage-free
+/// CacheIndex, psc_mib + psc_policy, default lfu), the policies' OLD cost model priced on the gpu
+/// reference site (machine-neutral, D68), and the PSC renders / guards in flight.
+pub struct PscSim<'a> {
+    policy: &'a PscPolicy,
+    pub store: CacheIndex,
+    /// Store key -> sub bytes (the rebuild pushes what was stored).
+    sizes: HashMap<String, u64>,
+    cost: CostPredictor,
+    ref_site: OffloadSite,
+    /// Seq job -> its pair / rebuild render.
+    pub jobs: HashMap<usize, PscJob>,
+    guards: HashMap<usize, Creating<'a>>,
+    pub count: PscCount,
+}
+
+/// PSC counters (resolved.toml), named after the real [PSC] lines.
+#[derive(Debug, Default, Clone)]
+pub struct PscCount {
+    pub create: u64,
+    pub stored: u64,
+    pub store_failed: u64,
+    pub rebuild: u64,
+    /// Rebuild decided but the sub left the store since (real: 'plain | sub evicted').
+    pub sub_evicted: u64,
+    /// Pair / rebuild work with a missing features row (plain full model used).
+    pub work_fallback: u64,
+    /// Plain by reason (not 'no cut'): not popular, not heavy, creating, no cost.
+    pub plain: BTreeMap<&'static str, u64>,
 }
 
 /// PolicyConfig from the setup; returns it with the resolved inputs (for resolved.toml).
@@ -322,6 +407,8 @@ pub struct PolicyRouter<'a> {
     site_names: Vec<String>,
     timers: Vec<(Time, usize)>,
     notes: Vec<(&'static str, usize, Value)>,
+    /// Partial segment cache (ticket 09), None = off.
+    pub psc: Option<PscSim<'a>>,
 }
 
 /// Prefetch counters (resolved.toml), names as the real [PREFETCH] lines.
@@ -390,7 +477,150 @@ impl<'a> PolicyRouter<'a> {
             site_names: Vec::new(),
             timers: Vec::new(),
             notes: Vec::new(),
+            psc: None,
         }
+    }
+
+    /// PSC on (ticket 09): `policy` from [`psc_policy`], owned by the caller.
+    pub fn with_psc(mut self, policy: &'a PscPolicy, setup: &Setup) -> Result<Self, String> {
+        self.models.check_psc()?;
+        let pol = match setup.other.get("psc_policy") {
+            None => CachePolicy::Lfu,
+            Some(toml::Value::String(p)) => p.parse()?,
+            Some(_) => return Err("setup: psc_policy must be lru | lfu".into()),
+        };
+        let c = setup_str(setup, "cost_coef", DEFAULT_COST_COEF);
+        let f = setup_str(setup, "cost_features", DEFAULT_COST_FEATURES);
+        let cost =
+            CostPredictor::load(&c, &f).map_err(|e| format!("PSC cost model {c}, {f}: {e}"))?;
+        self.psc = Some(PscSim {
+            policy,
+            store: CacheIndex::new((setup.psc_mib as usize) << 20, pol),
+            sizes: HashMap::new(),
+            cost,
+            ref_site: OffloadSite::new(
+                "psc-ref:0",
+                "psc-ref",
+                Config::new(Decode::Gpu, Render::Gpu, Encode::Cpu),
+            ),
+            jobs: HashMap::new(),
+            guards: HashMap::new(),
+            count: PscCount::default(),
+        });
+        Ok(self)
+    }
+
+    /// Real fetch_segment, after a segment cache miss of seq job j: PscPolicy::decide (sim seconds,
+    /// store peek, cost on the reference site) -> Plain / Create (pair) / Rebuild. The request
+    /// itself renders the pair / rebuild (select prices and draws it).
+    fn psc_decide(&mut self, j: usize, now: Time) {
+        let Some(psc) = self.psc.as_mut() else {
+            return;
+        };
+        let path = &self.reqs[j].path;
+        let policy: &'a PscPolicy = psc.policy;
+        let (store, cost, rs) = (&psc.store, &psc.cost, &psc.ref_site);
+        let plan = policy.decide(
+            path,
+            crate::des::to_ms(now) / 1000.0,
+            |k| store.contains_key(k),
+            |p| cost.predict_any(p, rs),
+        );
+        let costs_json = |c: &rust_obm::mod_feature::Costs| json!({"full_s": c.full_s, "rebuild_s": c.rebuild_s, "save_s": c.save_s});
+        match plan {
+            Plan::Plain(why) => {
+                if why != "no cut" {
+                    *psc.count.plain.entry(why).or_default() += 1;
+                    self.notes.push(("psc_plain", j, json!({ "reason": why })));
+                }
+            }
+            Plan::Create { cand, costs, guard } => {
+                let sub_bytes = self.models.psc_sub_bytes(&cand.key, path);
+                let mut note = costs_json(&costs);
+                note["k"] = cand.k.into();
+                note["key"] = cand.key.clone().into();
+                note["render"] = cand.pair_path.clone().into();
+                psc.count.create += 1;
+                psc.guards.insert(j, guard);
+                psc.jobs.insert(
+                    j,
+                    PscJob {
+                        kind: PscRender::Pair,
+                        k: cand.k,
+                        render: cand.pair_path,
+                        key: cand.key,
+                        sub_bytes,
+                    },
+                );
+                self.notes.push(("psc_create", j, note));
+            }
+            Plan::Rebuild { cand, costs } => {
+                // real: store.get(key) (a use) then the POST; gone since the decision -> plain
+                if !psc.store.use_key(&cand.key) {
+                    psc.count.sub_evicted += 1;
+                    self.notes
+                        .push(("psc_plain", j, json!({ "reason": "sub evicted" })));
+                    return;
+                }
+                let sub_bytes = psc.sizes.get(&cand.key).copied().unwrap_or(0);
+                let mut note = costs_json(&costs);
+                note["k"] = cand.k.into();
+                note["key"] = cand.key.clone().into();
+                note["render"] = cand.rebuild_path.clone().into();
+                psc.count.rebuild += 1;
+                psc.jobs.insert(
+                    j,
+                    PscJob {
+                        kind: PscRender::Rebuild,
+                        k: cand.k,
+                        render: cand.rebuild_path,
+                        key: cand.key,
+                        sub_bytes,
+                    },
+                );
+                self.notes.push(("psc_rebuild", j, note));
+            }
+        }
+    }
+
+    /// Real finish_psc after the client has the pair's full: the sub into the store, then the
+    /// 'creating' guard is dropped.
+    fn psc_finish(&mut self, j: usize) {
+        let Some(psc) = self.psc.as_mut() else {
+            return;
+        };
+        let Some(guard) = psc.guards.remove(&j) else {
+            return;
+        };
+        let job = &psc.jobs[&j];
+        let outcome = match psc.store.add(&job.key, job.sub_bytes as usize) {
+            Ok(_) => {
+                psc.count.stored += 1;
+                psc.sizes.insert(job.key.clone(), job.sub_bytes);
+                "stored"
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                psc.count.store_failed += 1;
+                "already stored"
+            }
+            Err(_) => {
+                psc.count.store_failed += 1;
+                "bigger than the store"
+            }
+        };
+        let note = json!({
+            "key": job.key,
+            "bytes": job.sub_bytes,
+            "used": psc.store.used(),
+            "outcome": outcome,
+        });
+        drop(guard);
+        let ev = if outcome == "stored" {
+            "psc_stored"
+        } else {
+            "psc_store_failed"
+        };
+        self.notes.push((ev, j, note));
     }
 
     /// Features of the setup that need the in-flight table (D175): coalesce now, prefetch in 06.
@@ -518,6 +748,26 @@ impl<'a> PolicyRouter<'a> {
                 m.insert(format!("prefetch_{k}"), v.to_string());
             }
         }
+        if let Some(p) = &self.psc {
+            let c = &p.count;
+            for (k, v) in [
+                ("create", c.create),
+                ("stored", c.stored),
+                ("store_failed", c.store_failed),
+                ("rebuild", c.rebuild),
+                ("sub_evicted", c.sub_evicted),
+                ("work_fallback", c.work_fallback),
+                ("store_used_bytes", p.store.used() as u64),
+            ] {
+                m.insert(format!("psc_{k}"), v.to_string());
+            }
+            for why in ["not popular", "not heavy", "creating", "no cost"] {
+                m.insert(
+                    format!("psc_plain_{}", why.replace(' ', "_")),
+                    c.plain.get(why).copied().unwrap_or(0).to_string(),
+                );
+            }
+        }
         m
     }
 
@@ -558,9 +808,9 @@ impl<'a> PolicyRouter<'a> {
     }
 }
 
-impl Router for PolicyRouter<'_> {
-    /// Real server (lib_segment.rs segment_lookup): segment cache get(path) before any LB call.
-    fn arrive(&mut self, j: usize, _job: &Job, now: Time) -> Arrival {
+impl PolicyRouter<'_> {
+    /// segment_lookup (Real) of job j: prefetch observe, segment cache get, in-flight table.
+    fn lookup(&mut self, j: usize, _job: &Job, now: Time) -> Arrival {
         if j >= self.reqs.len() {
             return Arrival::Lookup; // pushed jobs: the pusher already checked the caches
         }
@@ -617,6 +867,18 @@ impl Router for PolicyRouter<'_> {
         }
         Arrival::Lookup
     }
+}
+
+impl Router for PolicyRouter<'_> {
+    /// Real server (lib_segment.rs segment_lookup): segment cache get(path) before any LB call;
+    /// a request that renders goes through the PSC decision first (fetch_segment).
+    fn arrive(&mut self, j: usize, job: &Job, now: Time) -> Arrival {
+        let a = self.lookup(j, job, now);
+        if a == Arrival::Lookup && j < self.reqs.len() {
+            self.psc_decide(j, now);
+        }
+        a
+    }
 
     fn on_start(&mut self, j: usize, _job: &Job, site: usize, _now: Time) -> Option<Time> {
         if self.caches.asset.is_empty() {
@@ -642,10 +904,24 @@ impl Router for PolicyRouter<'_> {
                 (&pj.path, crate::models::pushed_key(&pj.path, pj.issue))
             }
         };
-        let Some(o) = self.lb.try_select_ticket(Some(path)) else {
+        // PSC: the real request is sent (and priced by the LB) as its pair / rebuild path
+        let psc_job = self.psc.as_ref().and_then(|p| p.jobs.get(&j));
+        let lb_path = psc_job.map_or(path.as_str(), |pj| pj.render.as_str());
+        let Some(o) = self.lb.try_select_ticket(Some(lb_path)) else {
             return Select::Park;
         };
-        let d = self.models.draw_keyed(path, key, o.worker_idx, self.seeds);
+        let d = match psc_job {
+            None => self.models.draw_keyed(path, key, o.worker_idx, self.seeds),
+            Some(pj) => {
+                let (d, fallback) = self
+                    .models
+                    .draw_psc(path, pj, key, o.worker_idx, self.seeds);
+                if fallback {
+                    self.psc.as_mut().expect("psc job").count.work_fallback += 1;
+                }
+                d
+            }
+        };
         self.drawn[j] = (d.stage_frac, d.size_bytes);
         self.tickets[j] = Some(o.ticket);
         Select::Site {
@@ -697,6 +973,8 @@ impl Router for PolicyRouter<'_> {
         {
             table.remove(path);
         }
+        // finish_psc: a pair's sub to the store after the client write (= this Done)
+        self.psc_finish(j);
         Some(complete_json(&d, &fb))
     }
 

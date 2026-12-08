@@ -103,15 +103,15 @@ Breakdown by hold-out subset (s2049 vs seed2042 c1 vs seed2042 c2):
 
 5. Mechanistic Network Models (fit on non-holdout mct_none rows)
 ------------------------------------------------------------------------
-Asset path catalog: 1281 paths (959 from cache-run [ASSET] site logs, 322 derived from the show spec, ticket 05)
+Asset path catalog: 1281 paths (786 from cache-run [ASSET] site logs, 495 derived from the show spec, ticket 05)
 mct_none rows: train=14914, holdout=4729
-Asset params (D169): per request 57.1 ms + 7.35 RTT, per fetch 5.97 ms + 1.289 RTT, no-cache extra 11.80 RTT/req, video ms/MB = 0.6226 d + 0.005131 d^2 (30 / 60 / 100 / 200: 23 / 56 / 114 / 330), sigma_log=0.255
+Asset params (D169): per request 57.2 ms + 7.35 RTT, per fetch 5.97 ms + 1.289 RTT, no-cache extra 11.80 RTT/req, video ms/MB = 0.6226 d + 0.005131 d^2 (30 / 60 / 100 / 200: 23 / 56 / 114 / 330), sigma_log=0.255
 Legs params:  req=1.000 RTT, head=1.098 RTT, total=2.098 RTT
 Body params:  a0=2.80 ms, a_rtt=5.903 ms/RTT, b0=5.20 ms/MB, b_rtt=2.787 ms/(MB*RTT)
 
 Asset mean error by RTT (ms):
-  train  : d=  0: obs=   202 pred=   194 (-3.8%) | d= 10: obs=   660 pred=   735 (+11.3%) | d= 30: obs=  1827 pred=  1823 (-0.2%) | d= 60: obs=  3744 pred=  3672 (-1.9%) | d=100: obs=  6185 pred=  5976 (-3.4%) | d=200: obs= 13307 pred= 12585 (-5.4%)
-  holdout: d= 30: obs=  1711 pred=  1769 (+3.4%) | d= 60: obs=  3523 pred=  3649 (+3.6%)
+  train  : d=  0: obs=   202 pred=   194 (-3.8%) | d= 10: obs=   660 pred=   735 (+11.3%) | d= 30: obs=  1827 pred=  1823 (-0.2%) | d= 60: obs=  3744 pred=  3672 (-1.9%) | d=100: obs=  6185 pred=  5975 (-3.4%) | d=200: obs= 13307 pred= 12585 (-5.4%)
+  holdout: d= 30: obs=  1711 pred=  1767 (+3.3%) | d= 60: obs=  3523 pred=  3659 (+3.9%)
 
 Body mean error by RTT (ms):
   train  : d=  0: obs=   19 pred=   18 (-4.2%) | d= 10: obs=   98 pred=  156 (+58.6%) | d= 30: obs=  398 pred=  427 (+7.3%) | d= 60: obs=  890 pred=  814 (-8.5%) | d=100: obs= 1447 pred= 1392 (-3.7%) | d=200: obs= 3508 pred= 2773 (-21.0%)

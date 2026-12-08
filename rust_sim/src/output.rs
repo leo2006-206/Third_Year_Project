@@ -161,7 +161,7 @@ pub fn write_csv(
                     site.addr().to_string(),
                     site.name.clone(),
                     site.host.clone(),
-                    (setting.legs.req + setting.legs.head) * d + u,
+                    (setting.legs.req + setting.legs.head) * d + u + to_ms(job.times.push),
                     // experiment schema (seq_bench.py): queue_ms = main wait + site queue
                     wait + to_ms(o.start.saturating_sub(o.site_arrive)),
                     to_ms(o.asset_done.saturating_sub(o.start)),

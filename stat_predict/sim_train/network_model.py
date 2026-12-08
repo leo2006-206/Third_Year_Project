@@ -128,6 +128,8 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
     request that the log attributes to this one; max bytes); n_dup = median per request of
     repeated own-file asks (a no-cache site fetches them again); next-segment files kept separately (Alfu cache only).
     Also returns per cache-run request (rtt, split, n_miss, n_hit, video_MB_miss, asset_ms) for the per-file fit.
+    Train runs only (meta.split == "train"; with --all-data every run is train): paths seen only in hold-out runs
+    are filled later by add_derived_paths like never-logged catalogue paths (D168, 12-08 review A1).
     Bounded memory: one site log or run CSV at a time.
     """
     logs: list[tuple[Path, float, str]] = []
@@ -140,6 +142,8 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
                 continue
             m = re.match(r"(.+)_site_(\w+)\.log$", log_f.name)
             meta = classify_run(log_f.with_name(m.group(1) + ".csv"), stat_root)
+            if meta.split != "train":
+                continue  # D168: the train-only catalogue never sees hold-out runs (12-08 review A1)
             logs.append((log_f, meta.d_om if m.group(2).startswith("om") else meta.d_rs, meta.split))
 
     # pass 1: in how many of a path's requests does each resource appear? Async adds of the PREVIOUS request
@@ -191,8 +195,8 @@ def build_asset_catalog(stat_root: Path) -> tuple[pd.DataFrame, dict[str, list[t
     resp_lists: dict[str, list[int]] = {}
     for csv_f in discover_run_csvs(stat_root):
         meta = classify_run(csv_f, stat_root)
-        if meta.is_psc:
-            continue
+        if meta.is_psc or meta.split != "train":
+            continue  # hold-out paths get derived rows (add_derived_paths), D168 / 12-08 review A1
         df = pd.read_csv(csv_f, usecols=["status", "size_bytes", "path"])
         ok = df[(df["status"] == 200) & (df["size_bytes"] > 0)]
         for p, s in zip(ok["path"].values, ok["size_bytes"].values):

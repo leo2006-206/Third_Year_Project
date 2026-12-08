@@ -54,8 +54,9 @@ def main():
         btag = 'coloc' if a.beta is None else f'b{a.beta:g}'
         name = f'{tag}_sampled_{btag}{a.suffix}'
         sampled = f'sim/setting/sampled/{name}.toml'
+        psc = ['--psc'] if re.search(r'(?m)^psc_mib = [1-9]', open(setup).read()) else []
         sh(['python3', f'{HERE}/sampled_setting.py', trace_setting, sampled, *([] if a.beta is None else ['--beta', str(a.beta)]), '--name', name,
-            '--hit-file-ms', str(a.hit_file_ms), '--model-dir', a.model_dir])
+            '--hit-file-ms', str(a.hit_file_ms), '--model-dir', a.model_dir, *psc])
         m = re.match(r'seq_a([0-9.]+)_case([0-9]+)\.csv$', os.path.basename(seq))
         if not m:
             sys.exit(f'{tag}: seq name must be seq_a<alpha>_case<n>.csv')
