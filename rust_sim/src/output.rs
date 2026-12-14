@@ -4,6 +4,7 @@
 //! plot scripts work unchanged), sim-only columns at the end. Seeds go to resolved.toml and the
 //! event-log header (not the CSV: a comment line would break the existing readers).
 
+use crate::clients::{ClientLeg, ClientsConfig};
 use crate::config::{LogLevel, Setting, Setup};
 use crate::csvio::field;
 use crate::des::{Time, to_ms};
@@ -31,6 +32,8 @@ pub struct ReqInfo {
 }
 
 pub const EXPERIMENT_COLS: &str = "req_idx,sched_ms,lag_ms,ttfb_ms,latency_ms,status,size_bytes,worker,net_ms,queue_ms,wait_ms,asset_ms,work_ms,decode_ms,render_ms,encode_ms,client_net_ms,send_epoch_ms,error,path";
+/// Clients in the loop only (sim-scaleup 01): appended after the sim (and leader) columns.
+pub const CLIENT_COLS: &str = ",client_class,client_up_ms,client_down_ms,client_ms";
 pub const SIM_COLS: &str = "site,host,arrive_us,site_arrive_us,start_us,asset_done_us,work_done_us,site_free_us,done_us,u_ms,k_eff,heat";
 
 pub struct RunFiles {
@@ -76,7 +79,9 @@ fn failure(job: &Job, o: &Outcome, timeout: Option<f64>, cap: Time) -> Option<(f
 /// columns 0, wait_ms = leader publish - arrive; a failed (504) leader gives its followers 502.
 /// `leader_col` adds the sim-only column leader_req at the end (runs with coalesce / prefetch;
 /// off = v1 columns byte-identical): leader's req_idx, 'p<issuing req>' for a prefetch leader.
+/// `clients` (sim-scaleup 01): appends CLIENT_COLS; None = v1 columns byte-identical.
 /// Returns (n_200, n_not_200).
+#[allow(clippy::too_many_arguments)] // one row = jobs + info + outcomes + 2 optional column groups
 pub fn write_csv(
     path: &Path,
     setting: &Setting,
@@ -85,6 +90,7 @@ pub fn write_csv(
     out: &[Outcome],
     cap: Time,
     leader_col: bool,
+    clients: Option<(&ClientsConfig, &[ClientLeg])>,
 ) -> Result<(usize, usize), String> {
     let f = File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
@@ -92,9 +98,10 @@ pub fn write_csv(
     let (mut ok, mut bad) = (0, 0);
     let io = |e: std::io::Error| e.to_string();
     let extra = if leader_col { ",leader_req" } else { "" };
-    writeln!(w, "{EXPERIMENT_COLS},{SIM_COLS}{extra}").map_err(io)?;
+    let client_cols = if clients.is_some() { CLIENT_COLS } else { "" };
+    writeln!(w, "{EXPERIMENT_COLS},{SIM_COLS}{extra}{client_cols}").map_err(io)?;
     assert!(jobs.len() >= info.len() && out.len() == jobs.len());
-    for ((job, inf), o) in jobs.iter().zip(info).zip(out) {
+    for (row, ((job, inf), o)) in jobs.iter().zip(info).zip(out).enumerate() {
         let arrive_ms = to_ms(job.arrive);
         let tail = to_ms(inf.ttfb_tail);
         let (mut status, mut error) = (200, String::new());
@@ -216,6 +223,24 @@ pub fn write_csv(
                 None => ",".into(),
             };
             w.write_all(l.as_bytes()).map_err(io)?;
+        }
+        if let Some((cfg, legs)) = clients {
+            // clients in the loop (sim-scaleup 01): client time = up + server latency + down (+ transfer if 200)
+            let leg = &legs[row];
+            let transfer = if status == 200 {
+                cfg.transfer_ms(leg.class, inf.size_bytes as f64)
+            } else {
+                0.0
+            };
+            write!(
+                w,
+                ",{},{:.3},{:.3},{:.3}",
+                field(cfg.class_name(leg.class)),
+                leg.up_ms,
+                leg.down_ms,
+                leg.up_ms + latency + leg.down_ms + transfer
+            )
+            .map_err(io)?;
         }
         writeln!(w).map_err(io)?;
     }
@@ -486,6 +511,7 @@ mod tests {
             &out,
             10_000 * MS,
             leader_col,
+            None,
         )
         .unwrap();
         let text = std::fs::read_to_string(&p).unwrap();

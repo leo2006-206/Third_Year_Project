@@ -25,6 +25,7 @@ def main():
     ap.add_argument('--client-ms', type=int, default=600000, help='gateway / client timeout -> 504 (seq_bench --timeout 600)')
     ap.add_argument('--service-scale', type=float, default=None, help='optional multiplier on drawn site service (work + asset) for D184 +-1%% band')
     ap.add_argument('--asset-kind', choices=('mechanistic', 'two_phase'), default='mechanistic', help='asset model slot kind (default: mechanistic)')
+    ap.add_argument('--rtt-sigma', type=float, default=None, help='optional per-request RTT noise sigma, RTT x (1 + N(0, sigma)) (D186); absent = off')
     a = ap.parse_args()
     md = a.model_dir
     with open(os.path.join(md, 'network.toml'), 'rb') as f:
@@ -37,6 +38,8 @@ def main():
     text = re.sub(r'(?m)^name = .*$', f'name = "{name}"', text, count=1)
     if a.service_scale is not None:
         text = re.sub(r'(?m)^name = .*$', f'name = "{name}"\nservice_scale = {a.service_scale:g}', text, count=1)
+    if a.rtt_sigma is not None:
+        text = re.sub(r'(?m)^name = .*$', lambda m: m[0] + f'\nrtt_sigma = {a.rtt_sigma:g}', text, count=1)
     if a.beta is not None:
         text = re.sub(r'(?m)^beta = .*$', f'beta = {a.beta}', text, count=1)
     coloc = '' if a.beta is not None else f'coloc = "{md}/coloc.csv"\n'

@@ -214,6 +214,11 @@ pub struct Setting {
     /// (D184: +-1% service band). Absent = 1.0 (unscaled, byte-identical to v1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_scale: Option<f64>,
+    /// Optional per-request RTT noise (D186): RTT_eff = RTT x (1 + sigma x z), z ~ N(0, 1) clipped to
+    /// [-3, 3], multiplier >= 0.05; ONE draw per (request, site) shared by asset, legs, body, PSC sub;
+    /// the U table lookup keeps the exact RTT. Absent / 0 = off (byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_sigma: Option<f64>,
     #[serde(default)]
     pub log_level: LogLevel,
     #[serde(default)]
@@ -226,6 +231,10 @@ pub struct Setting {
     #[serde(default)]
     pub host: Vec<Host>,
     pub site: Vec<Site>,
+    /// Clients IN THE LOOP (sim-scaleup 01, D189 / D193): class table; absent = off (seq t_ms = main
+    /// arrival, byte-identical to before). Needs a sim-mode seq (viewer_id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<crate::clients::ClientsConfig>,
 }
 
 fn default_profile() -> String {
@@ -236,6 +245,9 @@ impl Setting {
     pub fn validate(&self) -> Result<(), String> {
         if self.site.is_empty() {
             return Err("sim setting has no [[site]]".into());
+        }
+        if let Some(c) = &self.clients {
+            c.validate()?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.site {
@@ -288,6 +300,11 @@ impl Setting {
             && !(s > 0.0 && s.is_finite())
         {
             return Err(format!("service_scale {s} must be > 0 and finite"));
+        }
+        if let Some(s) = self.rtt_sigma
+            && !(s >= 0.0 && s.is_finite())
+        {
+            return Err(format!("rtt_sigma {s} must be >= 0 and finite"));
         }
         Ok(())
     }

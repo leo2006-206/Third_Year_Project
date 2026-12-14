@@ -1,0 +1,32 @@
+# Client classes C1-C4 (w10 slide 27, supervisor OK D188 Q7). RTT / downlink from research (docs/next_cites.md '### Clients':
+# FCC MBA 2023, Ookla UK 2025, Ofcom, Sui MobiSys 2016, Puffer NSDI 2020); SHARES = judgement, not sourced. jitter 0 (none researched).
+# Used IN THE LOOP via a setting [clients] table (sim-scaleup 01) or by the `clients` overlay bin.
+name = "c1c4_research"
+
+[[class]]
+name = "C1"
+share = 0.4
+rtt_ms = 10.0
+jitter_ms = 0.0
+bw_mbps = 120.0
+
+[[class]]
+name = "C2"
+share = 0.3
+rtt_ms = 20.0
+jitter_ms = 0.0
+bw_mbps = 40.0
+
+[[class]]
+name = "C3"
+share = 0.2
+rtt_ms = 32.0
+jitter_ms = 0.0
+bw_mbps = 30.0
+
+[[class]]
+name = "C4"
+share = 0.1
+rtt_ms = 60.0
+jitter_ms = 0.0
+bw_mbps = 4.0

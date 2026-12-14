@@ -50,9 +50,18 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
     let seeds = Seeds::new(seed);
+    // clients in the loop (sim-scaleup 01, D189 / D193): t_ms = client send, main arrival = send + uplink
+    let client_legs = match &setting.clients {
+        Some(c) => Some(c.legs(&reqs, &seeds)?),
+        None => None,
+    };
     let jobs: Vec<Job> = reqs
         .iter()
-        .map(|r| Job::real(r.idx, from_ms(r.t_ms)))
+        .enumerate()
+        .map(|(i, r)| {
+            let t = client_legs.as_ref().map_or(r.t_ms, |l| l[i].arrive_ms);
+            Job::real(r.idx, from_ms(t))
+        })
         .collect();
     let last = jobs.iter().map(|j| j.arrive).max().unwrap_or(0);
     let cap = cap(&setting);
@@ -110,6 +119,7 @@ fn run() -> Result<(), String> {
         &out,
         cap,
         setup.coalesce != 0 || setup.prefetch != 0,
+        setting.clients.as_ref().zip(client_legs.as_deref()),
     )?;
 
     let mut run = BTreeMap::new();

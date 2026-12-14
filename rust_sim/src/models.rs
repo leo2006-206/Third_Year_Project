@@ -927,9 +927,20 @@ pub struct Models {
     psc: Option<PscModel>,
     /// Optional multiplier on drawn site service (work + asset; U excluded, D184).
     service_scale: Option<f64>,
+    /// Per-request RTT noise sigma (D186); None / 0 = off.
+    rtt_sigma: Option<f64>,
 }
 
 impl Models {
+    /// RTT multiplier of (request key, site): 1 + sigma x z, z ~ N(0, 1) clipped to [-3, 3], >= 0.05.
+    /// Keyed stream "rtt" (CRN: same request + site -> same multiplier under every policy). None = off.
+    pub fn rtt_mult(&self, key: u64, site: usize, seeds: &Seeds) -> Option<f64> {
+        let s = self.rtt_sigma.filter(|s| *s > 0.0)?;
+        let k = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (site as u64);
+        let z = normal(&mut seeds.keyed("rtt", k)).clamp(-3.0, 3.0);
+        Some((1.0 + s * z).max(0.05))
+    }
+
     pub fn new(setting: &Setting) -> Result<Self, String> {
         let m = &setting.models;
         let mut paths: Option<(String, PathTable)> = None;
@@ -1029,6 +1040,7 @@ impl Models {
                 Some(slot) => Some(PscModel::load(slot, setting)?),
             },
             service_scale: setting.service_scale,
+            rtt_sigma: setting.rtt_sigma,
         })
     }
 
@@ -1119,7 +1131,8 @@ impl Models {
         if let BodyKind::Mech(b) = &self.body {
             // the sub crosses the network once: a rebuild pushes it with the job (request leg), a pair's
             // reply carries full + sub and main reads it all before the split (fetch_offload)
-            let sub_ms = job.sub_bytes as f64 / 1e6 * (b.b0 + b.b_rtt * self.rtt[site]);
+            let sub_ms = job.sub_bytes as f64 / 1e6
+                * (b.b0 + b.b_rtt * self.rtt[site] * d.times.rtt_mult.unwrap_or(1.0));
             match job.kind {
                 PscRender::Rebuild => d.times.push = from_ms(sub_ms),
                 PscRender::Pair => d.times.body += from_ms(sub_ms),
@@ -1144,9 +1157,11 @@ impl Models {
         &self,
         path: &str,
         site: usize,
+        key: u64,
+        seeds: &Seeds,
         cache: &mut rust_obm::mod_feature::CacheIndex,
     ) -> (f64, u32, u32) {
-        let rtt = self.rtt[site];
+        let rtt = self.rtt[site] * self.rtt_mult(key, site, seeds).unwrap_or(1.0);
         let (mut ms, hits, misses) = match &self.asset {
             AssetKind::Mech(a) => {
                 let files = a.files.as_ref().expect("check_asset_cache first");
@@ -1278,7 +1293,9 @@ impl Models {
     /// Times of a render of `path` on `site` with draw key `key` (seq jobs: req_idx; pushed jobs:
     /// [`pushed_key`]).
     pub fn draw_keyed(&self, path: &str, key: u64, site: usize, seeds: &Seeds) -> Drawn {
-        let rtt = self.rtt[site];
+        let rtt0 = self.rtt[site];
+        let rtt_mult = self.rtt_mult(key, site, seeds);
+        let rtt = rtt0 * rtt_mult.unwrap_or(1.0);
         let pa = self.paths.as_ref().map(|p| p[path]);
         let (work, stage_frac) = match &self.work {
             WorkKind::Fixed(ms) => (*ms, [0.0; 3]),
@@ -1319,7 +1336,7 @@ impl Models {
         };
         let u = match &self.u {
             UKind::Fixed(ms) => *ms,
-            UKind::Table(t) => t.at(rtt, uniform(&mut seeds.keyed("u", key))),
+            UKind::Table(t) => t.at(rtt0, uniform(&mut seeds.keyed("u", key))),
         };
         let (work, asset) = match self.service_scale {
             Some(s) => (work * s, asset * s),
@@ -1333,6 +1350,7 @@ impl Models {
                 body: from_ms(body),
                 hit: 0,
                 push: 0,
+                rtt_mult,
             },
             stage_frac,
             size_bytes: pa.map_or(0, |p| p.resp_bytes),
@@ -1410,6 +1428,44 @@ mod tests {
         assert_eq!(tier("gpu", "gpu"), "gpu");
         assert_eq!(tier("gpu", "llvmpipe"), "llvm");
         assert_eq!(tier("cpu", "cpu"), "cpudec_cpu");
+    }
+
+    #[test]
+    fn rtt_sigma_one_keyed_draw_per_request_site() {
+        let base = "name = \"t\"\n[[site]]\nname = \"s1\"\nhost = \"h1\"\nrtt_ms = 30.0\ndecode = \"gpu\"\nrender = \"gpu\"\nencode = \"gpu\"\ncpus = 4\nmachine = \"om\"\n[models.work]\nkind = \"fixed\"\nms = 1000.0\n[models.asset]\nkind = \"fixed\"\nms = 500.0\n[models.u]\nkind = \"fixed\"\nms = 100.0\n[models.body]\nkind = \"fixed\"\nms = 200.0\n";
+        let off: Setting = toml::from_str(base).unwrap();
+        assert!(!toml::to_string(&off).unwrap().contains("rtt_sigma"));
+        let zero: Setting = toml::from_str(&format!("rtt_sigma = 0.0\n{base}")).unwrap();
+        let on: Setting = toml::from_str(&format!("rtt_sigma = 0.1\n{base}")).unwrap();
+        assert!(on.validate().is_ok());
+        let bad: Setting = toml::from_str(&format!("rtt_sigma = -0.1\n{base}")).unwrap();
+        assert!(bad.validate().is_err());
+        let seeds = Seeds::new(7);
+        let (m_off, m_zero, m_on) = (
+            Models::new(&off).unwrap(),
+            Models::new(&zero).unwrap(),
+            Models::new(&on).unwrap(),
+        );
+        assert_eq!(m_off.rtt_mult(3, 0, &seeds), None);
+        assert_eq!(m_zero.rtt_mult(3, 0, &seeds), None);
+        assert_eq!(m_off.draw_keyed("/p", 3, 0, &seeds).times.rtt_mult, None);
+        // CRN: same (key, site) -> same multiplier; different key / site -> different
+        let a = m_on.rtt_mult(3, 0, &seeds).unwrap();
+        assert_eq!(Some(a), m_on.rtt_mult(3, 0, &Seeds::new(7)));
+        assert_ne!(Some(a), m_on.rtt_mult(4, 0, &seeds));
+        assert_ne!(Some(a), m_on.rtt_mult(3, 1, &seeds));
+        assert_eq!(m_on.draw_keyed("/p", 3, 0, &seeds).times.rtt_mult, Some(a));
+        // N(0, 0.1): mean ~1, sd ~0.1, clipped to 1 +- 0.3
+        let v: Vec<f64> = (0..20000)
+            .map(|k| m_on.rtt_mult(k, 0, &seeds).unwrap())
+            .collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+        assert!((mean - 1.0).abs() < 0.003, "{mean}");
+        assert!((sd - 0.1).abs() < 0.003, "{sd}");
+        assert!(v.iter().all(|x| (0.7 - 1e-12..=1.3 + 1e-12).contains(x)));
+        assert_eq!(crate::engine::leg(1000, None), 1000);
+        assert_eq!(crate::engine::leg(1000, Some(1.1)), 1100);
     }
 
     #[test]

@@ -913,13 +913,16 @@ impl Router for PolicyRouter<'_> {
         if self.caches.asset.is_empty() {
             return None;
         }
-        let path = match j.checked_sub(self.reqs.len()) {
-            None => &self.reqs[j].path,
-            Some(p) => &self.pushed[p].path,
+        let (path, key) = match j.checked_sub(self.reqs.len()) {
+            None => (&self.reqs[j].path, self.reqs[j].idx),
+            Some(p) => {
+                let pj = &self.pushed[p];
+                (&pj.path, crate::models::pushed_key(&pj.path, pj.issue))
+            }
         };
-        let (ms, h, m) = self
-            .models
-            .asset_cached(path, site, &mut self.caches.asset[site]);
+        let (ms, h, m) =
+            self.models
+                .asset_cached(path, site, key, self.seeds, &mut self.caches.asset[site]);
         self.caches.asset_hits += h as u64;
         self.caches.asset_misses += m as u64;
         Some(crate::des::from_ms(ms))

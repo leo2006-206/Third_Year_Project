@@ -30,6 +30,12 @@ fn run() -> Result<(), String> {
     setup.check_trace_supported()?;
     let mut setting: Setting = read_toml(&setting_path)?;
     setting.validate()?;
+    if setting.clients.is_some() {
+        return Err(
+            "trace replays the REAL main-server arrivals: [clients] is for the sim binary only"
+                .into(),
+        );
+    }
     if let Some(l) = parse_log_level(m.get("log-level"))? {
         setting.log_level = l;
     }
@@ -85,7 +91,16 @@ fn run() -> Result<(), String> {
     let (jobs, out) = engine.run(&mut Forced, cap, |t| log.event(t));
     log.requests(&jobs, &out);
     log.close()?;
-    let (ok, bad) = write_csv(&files.csv, &setting, &jobs, &input.info, &out, cap, false)?;
+    let (ok, bad) = write_csv(
+        &files.csv,
+        &setting,
+        &jobs,
+        &input.info,
+        &out,
+        cap,
+        false,
+        None,
+    )?;
 
     let mut run = BTreeMap::new();
     run.insert("bin".into(), "trace".into());

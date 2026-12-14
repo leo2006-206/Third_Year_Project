@@ -38,6 +38,16 @@ pub struct JobTimes {
     pub hit: Time,
     /// Extra request-leg time (PSC rebuild: the sub pushed with the job, ticket 09); 0 = none.
     pub push: Time,
+    /// Per-request RTT multiplier (D186 rtt_sigma); None = exact RTT. Scales the legs.
+    pub rtt_mult: Option<f64>,
+}
+
+/// A site leg scaled by the job's RTT multiplier (None = unchanged, byte-identical).
+pub fn leg(t: Time, m: Option<f64>) -> Time {
+    match m {
+        None => t,
+        Some(m) => (t as f64 * m).round() as Time,
+    }
 }
 
 /// What a job is (D175 Q4). Seq jobs start as `Real` and become `Follower` when they join a
@@ -461,7 +471,8 @@ impl Engine {
                 self.jobs[j].times = times;
                 self.out[j].select = now;
                 self.sim.schedule(
-                    self.sites[site].leg_req + self.jobs[j].times.push,
+                    leg(self.sites[site].leg_req, self.jobs[j].times.rtt_mult)
+                        + self.jobs[j].times.push,
                     Event::SiteArrive(j),
                 );
                 self.emit(on_trace, "select", j, decision);
@@ -610,7 +621,7 @@ impl Engine {
                 if let Some(next) = st.queue.pop_front() {
                     self.start(next, s, router);
                 }
-                let head = self.sites[s].leg_head;
+                let head = leg(self.sites[s].leg_head, self.jobs[j].times.rtt_mult);
                 self.out[j].head = now + head;
                 self.sim
                     .schedule(head + self.jobs[j].times.body, Event::Done(j));

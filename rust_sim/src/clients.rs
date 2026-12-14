@@ -7,12 +7,14 @@
 
 use crate::models::{normal, uniform};
 use crate::seed::Seeds;
-use serde::Deserialize;
+use crate::seq::SeqReq;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Key-space split on the "client" stream: class draws use viewer_id, jitter draws JITTER_KEY | req_idx.
 const JITTER_KEY: u64 = 1 << 63;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientClass {
     pub name: String,
@@ -27,7 +29,7 @@ pub struct ClientClass {
     pub bw_mbps: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientsConfig {
     pub name: String,
@@ -85,10 +87,66 @@ impl ClientsConfig {
         size_bytes: f64,
         seeds: &Seeds,
     ) -> f64 {
+        latency_ms + self.rtt_ms(class, req_idx, seeds) + self.transfer_ms(class, size_bytes)
+    }
+
+    /// Client RTT of one request (ms): class RTT + jitter x N(0, 1), >= 0 (one keyed draw per request).
+    pub fn rtt_ms(&self, class: usize, req_idx: u64, seeds: &Seeds) -> f64 {
         let c = &self.classes[class];
         let z = normal(&mut seeds.keyed("client", JITTER_KEY | req_idx));
-        let rtt = (c.rtt_ms + c.jitter_ms * z).max(0.0);
-        latency_ms + rtt + size_bytes * 8.0 / (c.bw_mbps * 1000.0)
+        (c.rtt_ms + c.jitter_ms * z).max(0.0)
+    }
+
+    /// Response transfer over the client downlink (ms).
+    pub fn transfer_ms(&self, class: usize, size_bytes: f64) -> f64 {
+        size_bytes * 8.0 / (self.classes[class].bw_mbps * 1000.0)
+    }
+
+    /// Clients IN THE LOOP (sim-scaleup 01, D189 / D193): per request (seq order) its class, one-way
+    /// uplink / downlink (RTT draw / 2 each) and main-server arrival (ms) = max(send + up, previous
+    /// arrival of the same viewer): one connection per client, so a client's requests never overtake.
+    pub fn legs(&self, reqs: &[SeqReq], seeds: &Seeds) -> Result<Vec<ClientLeg>, String> {
+        let mut last: HashMap<u64, f64> = HashMap::new();
+        let mut order: Vec<usize> = (0..reqs.len()).collect();
+        order.sort_by(|&a, &b| reqs[a].t_ms.total_cmp(&reqs[b].t_ms).then(a.cmp(&b)));
+        let mut out = vec![ClientLeg::default(); reqs.len()];
+        for i in order {
+            let r = &reqs[i];
+            let v = r.viewer_id.ok_or_else(|| {
+                "clients in the loop need a sim-mode seq with a viewer_id column (generate_request_seq.py --mode sim)"
+                    .to_string()
+            })?;
+            let class = self.class_of(v, seeds);
+            let rtt = self.rtt_ms(class, r.idx, seeds);
+            let mut arrive = r.t_ms + rtt / 2.0;
+            if let Some(&prev) = last.get(&v) {
+                arrive = arrive.max(prev);
+            }
+            last.insert(v, arrive);
+            out[i] = ClientLeg {
+                class,
+                up_ms: arrive - r.t_ms,
+                down_ms: rtt / 2.0,
+                arrive_ms: arrive,
+            };
+        }
+        Ok(out)
+    }
+}
+
+/// One request's client legs (clients in the loop).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientLeg {
+    pub class: usize,
+    /// Main arrival - send (uplink one-way + any FIFO wait behind the same client's earlier request).
+    pub up_ms: f64,
+    pub down_ms: f64,
+    pub arrive_ms: f64,
+}
+
+impl ClientsConfig {
+    pub fn class_name(&self, class: usize) -> &str {
+        &self.classes[class].name
     }
 }
 

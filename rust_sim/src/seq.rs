@@ -9,6 +9,8 @@ pub struct SeqReq {
     pub idx: u64,
     pub t_ms: f64,
     pub path: String,
+    /// Sim-mode seqs only (D158 Q1): the client of the request.
+    pub viewer_id: Option<u64>,
 }
 
 pub fn read_seq(path: &Path) -> Result<Vec<SeqReq>, String> {
@@ -16,12 +18,18 @@ pub fn read_seq(path: &Path) -> Result<Vec<SeqReq>, String> {
     for c in ["req_idx", "t_ms", "path"] {
         t.col(c)?;
     }
+    let has_viewer = t.col("viewer_id").is_ok();
     let mut out = Vec::with_capacity(t.rows.len());
     for r in 0..t.rows.len() {
         out.push(SeqReq {
             idx: t.u64(r, "req_idx")?,
             t_ms: t.f64(r, "t_ms")?,
             path: t.str(r, "path")?.trim().to_string(),
+            viewer_id: if has_viewer {
+                Some(t.u64(r, "viewer_id")?)
+            } else {
+                None
+            },
         });
     }
     let mut seen = std::collections::HashSet::new();

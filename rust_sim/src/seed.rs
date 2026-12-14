@@ -8,7 +8,7 @@ use rand_core::SeedableRng;
 use std::collections::BTreeMap;
 
 /// Every named random stream of the sim (written to the output header).
-pub const STREAMS: [&str; 6] = ["asset", "work", "u", "body", "lb", "client"];
+pub const STREAMS: [&str; 7] = ["asset", "work", "u", "body", "lb", "client", "rtt"];
 
 /// FNV-1a 64 over master seed bytes + name: stable across platforms and Rust versions.
 pub fn child_seed(master: u64, name: &str) -> u64 {

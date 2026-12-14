@@ -47,7 +47,8 @@ def main():
         sys.exit(f'cannot parse <lb>_<features>_<n> from {base}')
     lb, features, _ = m.groups()
     main_log = base + '_main.log'
-    sites, setup = [], {'lb': lb, 'features': features}
+    # file label -> policy arg: iwrr331 = policy 'iwrr' (lb_policies.md; 3:3:1 is the label, weights come from the sites)
+    sites, setup = [], {'lb': {'iwrr331': 'iwrr'}.get(lb, lb), 'features': features}
     with open(main_log) as f:
         for i, line in enumerate(f):
             if i > 400:  # settings are printed at start

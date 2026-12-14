@@ -10,7 +10,7 @@ SPEC lines: tag | real run glob | seq csv     ('#' = comment). Per case:
 
 Usage: python3 sim/tools/run_cases.py SPEC --out-dir DIR [--beta 0.1 (default: coloc table)] [--seeds 10] [--jobs 8]
 """
-import argparse, glob, os, re, subprocess, sys
+import argparse, glob, os, re, subprocess, sys, tomllib
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +34,7 @@ def main():
     ap.add_argument('--suffix', default='', help='appended to the sim setting name (variants)')
     ap.add_argument('--model-dir', default='sim/model', help='trained models (sim/model = all-data, sim/model_trainonly = validation fit)')
     ap.add_argument('--service-scale', type=float, default=None, help='optional multiplier on drawn site service (work + asset) for D184 +-1%% band')
+    ap.add_argument('--rtt-sigma', type=float, default=None, help='optional per-request RTT noise sigma, RTT x (1 + N(0, sigma)) (D186); absent = off')
     ap.add_argument('--asset-kind', choices=('mechanistic', 'two_phase'), default='mechanistic', help='asset model slot kind (default: mechanistic)')
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
@@ -67,9 +68,10 @@ def main():
         sscale = [] if a.service_scale is None else ['--service-scale', str(a.service_scale)]
         akind = [] if a.asset_kind == 'mechanistic' else ['--asset-kind', a.asset_kind]
         sh(['python3', f'{HERE}/sampled_setting.py', trace_setting, sampled, *([] if a.beta is None else ['--beta', str(a.beta)]), '--name', name,
-            '--hit-file-ms', str(a.hit_file_ms), '--model-dir', a.model_dir, *psc, *sscale, *akind])
+            '--hit-file-ms', str(a.hit_file_ms), '--model-dir', a.model_dir, *psc, *sscale, *akind, *([] if a.rtt_sigma is None else ['--rtt-sigma', str(a.rtt_sigma)])])
         d = f'sim/stat/{name}/{os.path.basename(os.path.dirname(seq))}/run_a{alpha}_c{case_n}'
-        lbf = os.path.basename(setup)[:-5]  # <lb>_<features>
+        su = tomllib.load(open(setup, 'rb'))
+        lbf = f"{su['lb']}_{su['features']}"  # sim output name = policy arg (iwrr331 file label -> iwrr)
         return (tag, rg, seq, real, setup, sampled, trace_setting, d, lbf)
 
     with ThreadPoolExecutor(a.jobs) as ex:
