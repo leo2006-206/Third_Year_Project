@@ -225,6 +225,20 @@ fn machine_factor_seg_frac_and_lognormal_tier() {
 }
 
 #[test]
+fn site_factor_override_replaces_the_machine_table() {
+    // D202 ablation: an rs site (table 0.5) with factor = 1.0 works like om (table 1.0): 600, not 300
+    let d = dir("factor_override");
+    model_files(&d, 1.0, 1.0, 1.0);
+    let rs_neutral = site("rs1", "rs", "gpu", 0.0) + "factor = 1.0\n";
+    let r = run(&d, "rr", &[rs_neutral], &[(0, P)], 1);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(col(&r.csv, "work_ms"), ["600"]);
+    let bad = site("rs1", "rs", "gpu", 0.0) + "factor = -1.0\n";
+    let r = run(&d, "rr", &[bad], &[(0, P)], 1);
+    assert!(!r.ok && r.stderr.contains("factor"), "{}", r.stderr);
+}
+
+#[test]
 fn work_offset_chain_path_layout_view_then_one() {
     let d = dir("offset");
     model_files(&d, 1.0, 1.0, 1.0);

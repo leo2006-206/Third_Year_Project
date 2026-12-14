@@ -146,6 +146,11 @@ class TestSiteList(unittest.TestCase):
                 'encode': 'cpu',
                 'cpus': 4,
                 'machine': 'rs',
+                # D202 ablation defaults: neutral machine, no co-location / heat
+                'factor': 1.0,
+                'b_cpu': 0.0,
+                'b_gpu': 0.0,
+                'heat_g': 0.0,
             }
             for s in doc['site']:
                 stripped = {k: v for k, v in s.items() if k not in ('name', 'host', 'addr')}
@@ -186,7 +191,8 @@ class TestSiteList(unittest.TestCase):
                 self.assertEqual(s['render'], 'gpu')
                 self.assertEqual(s['encode'], 'cpu')
                 self.assertEqual(s['cpus'], 4)
-                self.assertEqual(s['rtt_ms'], 30.0)
+                self.assertEqual(s['rtt_ms'], 0.0)  # D202 default: site RTT 0
+                self.assertEqual(s['factor'], 1.0)
                 self.assertEqual(float(h['cores']), self.machine_busy['om']['cores'])
                 self.assertEqual(float(h['gpus']), self.machine_busy['om']['gpus'])
 
@@ -196,6 +202,23 @@ class TestSiteList(unittest.TestCase):
             self.assertIn('u', doc['models'])
             self.assertIn('legs', doc)
             self.assertIn('timeouts', doc)
+
+    def test_table_keeps_the_machine_terms(self):
+        # --factor table --coloc table: no override keys -> machine factor / co-location / heat from the tables
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, 'rs_table.toml')
+            r = subprocess.run(
+                [sys.executable, os.path.join(HERE, 'site_list.py'), '--n', '2', '--rtt-ms', '60',
+                 '--factor', 'table', '--coloc', 'table', '--out', out_path],
+                cwd=REPO_ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_path, 'rb') as f:
+                doc = tomllib.load(f)
+            for s in doc['site']:
+                self.assertEqual(s['rtt_ms'], 60.0)
+                for k in ('factor', 'b_cpu', 'b_gpu', 'heat_g'):
+                    self.assertNotIn(k, s)
 
     def test_rejects_invalid_args(self):
         with self.assertRaises(ValueError):

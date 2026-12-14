@@ -496,12 +496,15 @@ impl WorkModel {
                     "{coef_p}: no work model for {stage} | {bk} (site '{}')",
                     s.name
                 ))?;
-                let f = *factor
-                    .get(&(s.machine.clone(), stage.to_string(), bk.clone()))
-                    .ok_or(format!(
-                        "{fac_p}: no factor for machine '{}' {stage} | {bk} (site '{}')",
-                        s.machine, s.name
-                    ))?;
+                let f = match s.factor {
+                    Some(f) => f,
+                    None => *factor
+                        .get(&(s.machine.clone(), stage.to_string(), bk.clone()))
+                        .ok_or(format!(
+                            "{fac_p}: no factor for machine '{}' {stage} | {bk} (site '{}')",
+                            s.machine, s.name
+                        ))?,
+                };
                 st.push(StageModel {
                     factor: f,
                     ..m.clone()

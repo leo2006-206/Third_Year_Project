@@ -139,6 +139,10 @@ pub struct Site {
     pub b_gpu: Option<f64>,
     #[serde(default)]
     pub heat_g: Option<f64>,
+    /// Explicit machine factor for every work stage (D202 ablation: 1.0 = neutral machine); wins over
+    /// the factor table [machine, stage, backend]. Absent = table (byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor: Option<f64>,
 }
 
 /// One physical machine (D171): the `host` of the sites; a modelling abstraction, not a hardware target.
@@ -259,6 +263,9 @@ impl Setting {
             }
             if s.beta.is_some_and(|b| b < 0.0) {
                 return Err(format!("site '{}': beta < 0", s.name));
+            }
+            if s.factor.is_some_and(|f| f <= 0.0 || !f.is_finite()) {
+                return Err(format!("site '{}': factor must be > 0", s.name));
             }
             for (k, v) in [("b_cpu", s.b_cpu), ("b_gpu", s.b_gpu), ("heat_g", s.heat_g)] {
                 if v.is_some_and(|b| b < 0.0 || !b.is_finite()) {
