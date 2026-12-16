@@ -61,6 +61,7 @@ Outputs (servers_benchmark/sequences/, or --out-dir):
 """
 
 import csv
+import heapq
 import json
 import re
 import sys
@@ -679,10 +680,50 @@ def sim_viewer_count(viewer_rate: float, pre_roll_s: float, duration_s: float) -
     return int(np.ceil(need + 6 * np.sqrt(need) + 20))
 
 
+class SummaryAcc:
+    """[Honest] Running per-viewer statistics for sim mode: prints exactly what print_summary prints, without
+    keeping the viewer paths (a few numbers per viewer + counters)."""
+
+    def __init__(self, params: ViewerParams):
+        self.params = params
+        self.lens, self.session_s, self.videos, self.combo_changes = [], [], [], []
+        self.segs, self.shows, self.kinds = {}, {}, {}
+        self.n_flat = 0
+
+    def add(self, path: list[tuple[int, int]], offsets: list[float], kind_shows: list[str]):
+        self.lens.append(len(path))
+        self.session_s.append(offsets[-1] + self.params.segment_gap_s)
+        self.videos.append(sum(seg == 0 for _, seg in path))
+        self.combo_changes.append(sum(k1 != k2 and s2 == s1 + 1 for (k1, s1), (k2, s2) in zip(path, path[1:])))
+        for k, seg in path:
+            self.segs[seg] = self.segs.get(seg, 0) + 1
+            self.shows[kind_shows[k]] = self.shows.get(kind_shows[k], 0) + 1
+            self.kinds[k] = self.kinds.get(k, 0) + 1
+        self.n_flat += len(path)
+
+    def print(self, alpha: float, kinds: list[str]):
+        # same expressions as print_summary (value_counts = counts sorted descending, stable on first-seen order)
+        lens, session_s = np.array(self.lens), np.array(self.session_s)
+        segs = (pd.Series(self.segs) / self.n_flat).sort_index()
+        shows = (pd.Series(self.shows) / self.n_flat).sort_values(ascending=False, kind="stable")
+        kind_counts = pd.Series(self.kinds).sort_values(ascending=False, kind="stable")
+        print(f"\n=== alpha={alpha}: {len(lens)} viewers, {self.n_flat} segment requests ===")
+        print(f"segments/viewer: mean {lens.mean():.2f}, median {np.median(lens):.0f}, p90 {np.percentile(lens, 90):.0f}, "
+              f"max {lens.max()} | session {session_s.mean():.0f}s | videos/viewer {np.mean(self.videos):.2f} | "
+              f"combination changes/viewer {np.mean(self.combo_changes):.2f}")
+        print("segment share: " + ", ".join(f"{k * SEG_LEN_S}s {v:.2f}" for k, v in segs.items()))
+        print(f"distinct kinds: {len(kind_counts)}/{len(kinds)}, top-10 {kind_counts.iloc[:10].sum() / self.n_flat:.2f}")
+        print("show share: " + ", ".join(f"{s} {v:.2f}" for s, v in shows.items()))
+
+
 def main_sim(out_dir: Path, seed: int, viewer_rate: float, duration_s: float, alphas: list[float]):
     """[Dishonest I/O] SIM MODE: absolute viewer rate, no capacity fit / window redraw; writes seq_a<alpha>.csv
     (req_idx, t_ms, path, viewer_id), seq_a<alpha>_viewers.csv and meta.csv to out_dir. Viewer v = attempt 0's
-    streams of experiment mode (prefix-stable: more viewers never change earlier ones)."""
+    streams of experiment mode (prefix-stable: more viewers never change earlier ones).
+    STREAMING (12-14, ticket 06): viewers are drawn and written one at a time; their requests wait in a heap
+    keyed (t, viewer, step) = the order of place_viewers' stable sort, and leave it once t < the next viewer's
+    start (starts rise, offsets >= 0: no later viewer can come earlier). Memory ~ viewers watching at once,
+    not the whole run; output byte-identical to the old in-memory version (place_viewers + print_summary)."""
     viewer = ViewerParams()
     script_dir = Path(__file__).resolve().parent
     kinds = load_kinds(script_dir / "request_kind.txt")
@@ -698,6 +739,7 @@ def main_sim(out_dir: Path, seed: int, viewer_rate: float, duration_s: float, al
     last_start = -PRE_ROLL_S + unit_gaps.sum() / viewer_rate
     if last_start < duration_s:
         raise SystemExit(f"[Error] viewers run out at {last_start:.0f} s < duration {duration_s} s (should not happen)")
+    starts = -PRE_ROLL_S + np.cumsum(unit_gaps) / viewer_rate  # same expression as place_viewers
     meta = []
     for alpha in alphas:
         probs, used_rank = two_level_popularity(
@@ -708,33 +750,49 @@ def main_sim(out_dir: Path, seed: int, viewer_rate: float, duration_s: float, al
         show_p = np.array([probs[combos[s][0]].sum() for s in shows])
         content_rng = np.random.default_rng(content_ss.spawn(1)[0])
         decision_rng = np.random.default_rng(decision_ss.spawn(1)[0])
-        paths = [
-            viewer_path(shows, show_p, combos, show_segments, viewer, content_rng, decision_rng)
-            for _ in range(n_viewers)
-        ]
-        requests = place_viewers(paths, unit_gaps, viewer_rate, PRE_ROLL_S, duration_s, viewer)
-        if not requests:
+        acc = SummaryAcc(viewer)
+        heap: list[tuple[float, int, int, int, int]] = []
+        n_req = n_users = 0
+        with (out_dir / f"seq_a{alpha}_viewers.csv").open("w", newline="", encoding="utf-8") as fv, \
+             (out_dir / f"seq_a{alpha}.csv").open("w", newline="", encoding="utf-8") as fs:
+            wv, ws = csv.writer(fv), csv.writer(fs)
+            wv.writerow(["user_id", "step", "offset_s", "kind_idx", "show", "seg_start", "seg_end"])
+            ws.writerow(["req_idx", "t_ms", "path", "viewer_id"])
+
+            def emit_before(t_limit: float):
+                nonlocal n_req
+                while heap and heap[0][0] < t_limit:
+                    t, uid, _, kind, seg = heapq.heappop(heap)
+                    ws.writerow([n_req, round(t * 1000), segment_path(kinds[kind], seg), uid])
+                    n_req += 1
+
+            for uid in range(n_viewers):
+                path = viewer_path(shows, show_p, combos, show_segments, viewer, content_rng, decision_rng)
+                offsets = path_offsets(path, viewer)
+                wv.writerows([uid, step, offset, k, kind_shows[k], s * SEG_LEN_S, (s + 1) * SEG_LEN_S]
+                             for step, ((k, s), offset) in enumerate(zip(path, offsets)))
+                acc.add(path, offsets, kind_shows)
+                start = starts[uid]
+                emit_before(start)
+                if start >= duration_s:
+                    continue  # place_viewers stops here; paths are still drawn (streams, viewers file)
+                placed = False
+                for step, ((kind, seg), offset) in enumerate(zip(path, offsets)):
+                    t = start + offset
+                    if 0 <= t < duration_s:
+                        heapq.heappush(heap, (float(t), uid, step, kind, seg))
+                        placed = True
+                n_users += placed
+            emit_before(float("inf"))
+        if n_req == 0:
             raise SystemExit(f"[Error] alpha {alpha}: no request in the window (viewer rate too low?)")
         print(f"\nshow popularity ranking: {', '.join(used_rank)}")
-        print_summary(alpha, paths, kinds, kind_shows, viewer)
-        write_rows(
-            out_dir / f"seq_a{alpha}_viewers.csv",
-            ["user_id", "step", "offset_s", "kind_idx", "show", "seg_start", "seg_end"],
-            [[uid, step, offset, k, kind_shows[k], s * SEG_LEN_S, (s + 1) * SEG_LEN_S]
-             for uid, p in enumerate(paths)
-             for step, ((k, s), offset) in enumerate(zip(p, path_offsets(p, viewer)))],
-        )
-        write_rows(
-            out_dir / f"seq_a{alpha}.csv",
-            ["req_idx", "t_ms", "path", "viewer_id"],
-            [[i, round(r.t_s * 1000), segment_path(kinds[r.kind], r.seg), r.uid] for i, r in enumerate(requests)],
-        )
-        n_users = len({r.uid for r in requests})
-        mean_len = float(np.mean([len(p) for p in paths]))
-        print(f"  sim: viewer rate {viewer_rate}/s -> {len(requests)} requests ({len(requests) / duration_s:.4f}/s) "
+        acc.print(alpha, kinds)
+        mean_len = float(np.mean(acc.lens))
+        print(f"  sim: viewer rate {viewer_rate}/s -> {n_req} requests ({n_req / duration_s:.4f}/s) "
               f"from {n_users} viewers in the {duration_s} s window")
         meta.append([alpha, seed, viewer_rate, duration_s, PRE_ROLL_S, n_viewers, f"{mean_len:.3f}",
-                     len(requests), f"{len(requests) / duration_s:.4f}", n_users])
+                     n_req, f"{n_req / duration_s:.4f}", n_users])
     write_rows(
         out_dir / "meta.csv",
         ["alpha", "seed", "viewer_rate_rps", "duration_s", "pre_roll_s", "viewers_generated",
