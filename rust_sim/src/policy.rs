@@ -434,6 +434,9 @@ pub struct PolicyRouter<'a> {
     hold: Time,
     /// Live prefetches by job index (issued, not yet expired).
     pf: HashMap<usize, PfLive>,
+    /// Seq request idx -> position of its first job (prefetch on only): the prefetch_skip note's job.
+    /// Replaces a linear reqs scan per skip that made P runs quadratic in N (12-16, ~20 min at N96).
+    req_pos: HashMap<u64, usize>,
     /// Finished prefetch renders (sidecar rows).
     pub prefetch_rows: Vec<PrefetchRow>,
     pub pf_count: PfCount,
@@ -512,6 +515,7 @@ impl<'a> PolicyRouter<'a> {
             prefetch: None,
             hold: 0,
             pf: HashMap::new(),
+            req_pos: HashMap::new(),
             prefetch_rows: Vec::new(),
             pf_count: PfCount::default(),
             site_names: Vec::new(),
@@ -684,6 +688,9 @@ impl<'a> PolicyRouter<'a> {
                 std::time::Duration::from_secs_f64(hold_s),
             ));
             self.hold = crate::des::from_ms(hold_s * 1000.0);
+            for (j, r) in self.reqs.iter().enumerate() {
+                self.req_pos.entry(r.idx).or_insert(j); // first match, as position() gave
+            }
             self.site_names = setting.site.iter().map(|s| s.name.clone()).collect();
         }
         if self.coalesce || self.prefetch.is_some() {
@@ -713,7 +720,7 @@ impl<'a> PolicyRouter<'a> {
         };
         if let Some(reason) = skip {
             // the note needs a job: the trigger (a seq job, index = its position)
-            let tj = self.reqs.iter().position(|r| r.idx == trigger).unwrap_or(0);
+            let tj = self.req_pos.get(&trigger).copied().unwrap_or(0);
             self.notes.push((
                 "prefetch_skip",
                 tj,
