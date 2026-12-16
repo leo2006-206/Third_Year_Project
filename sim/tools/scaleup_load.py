@@ -12,6 +12,7 @@ Subcommands:
       busy per job (mean, 95 % CI) -> mu_1; completions inside the window / window per run (saturation throughput).
   k --meta M1 [M2 ...] --alpha A        pooled requests per viewer from generator meta.csv files.
   seqs --root sim/seq/scaleup_testbed --mu A=MU ... --k A=K ... --n 1 2 4 .. --len 600 3600 --seeds 2037 2038 2039
+       [--mu-n FILE]  (CSV alpha,n_sites,mu: per-N capacity of mixed sites, sim-dag B3)
       writes <root>/a<A>/N<n>_L<len>_s<seed>/{seq_a<A>.csv, seq_a<A>_viewers.csv, meta.csv} + <root>/index.csv (skips existing).
   util --csv OUT.csv --n-sites N --window W     measured site busy share (busy clipped to the window / (N x W)).
 """
@@ -91,12 +92,18 @@ def seq_dir(root, alpha, n, length, seed):
     return os.path.join(root, f'a{alpha}', f'N{n}_L{length}_s{seed}')
 
 
-def make_seqs(root, mus, ks, ns, lengths, seeds, dry=False):
-    """Generate every (alpha, N, length, seed) seq (skips a folder with meta.csv); rewrite index.csv."""
+def make_seqs(root, mus, ks, ns, lengths, seeds, dry=False, mu_n=None):
+    """Generate every (alpha, N, length, seed) seq (skips a folder with meta.csv); rewrite index.csv.
+    mu_n: optional {(alpha, N): mu} = per-N site capacity (sites differ, sim-dag B3); missing (alpha, N) -> mus[alpha]."""
+    mu_n = mu_n or {}
+    for a, _ in mu_n:
+        if a not in mus:
+            raise KeyError(f'mu_n has alpha {a!r} that is not generated ({sorted(mus)})')
     rows = []
     for alpha in sorted(mus):
         for n in ns:
-            vr = viewer_rate(n, mus[alpha], ks[alpha])
+            mu = mu_n.get((alpha, n), mus[alpha])
+            vr = viewer_rate(n, mu, ks[alpha])
             for length in lengths:
                 for seed in seeds:
                     d = seq_dir(root, alpha, n, length, seed)
@@ -106,7 +113,7 @@ def make_seqs(root, mus, ks, ns, lengths, seeds, dry=False):
                                         '--duration', str(length), '--seed', str(seed), '--alpha', str(alpha),
                                         '--out-dir', d], check=True, stdout=subprocess.DEVNULL)
                     m = next(csv.DictReader(open(meta))) if os.path.exists(meta) else {}
-                    target = RHO * n * mus[alpha]
+                    target = RHO * n * mu
                     got = float(m['lambda_req_rps']) if m else float('nan')
                     rows.append([alpha, n, length, seed, f'{vr:.6f}', f'{target:.4f}', m.get('n_requests', ''),
                                  f'{got:.4f}', f'{got / target:.3f}',
@@ -151,6 +158,7 @@ def main(argv=None):
     s.add_argument('--root', required=True)
     s.add_argument('--mu', nargs='+', required=True, help='ALPHA=MU req/s')
     s.add_argument('--k', nargs='+', required=True, help='ALPHA=K requests per viewer')
+    s.add_argument('--mu-n', help='CSV alpha,n_sites,mu: per-N capacity, overrides --mu at those (alpha, N)')
     s.add_argument('--n', nargs='+', type=int, required=True)
     s.add_argument('--len', nargs='+', type=int, required=True)
     s.add_argument('--seeds', nargs='+', type=int, required=True)
@@ -170,7 +178,11 @@ def main(argv=None):
         mus, ks = _kv(a.mu), _kv(a.k)
         if set(mus) != set(ks):
             ap.error('--mu and --k need the same alphas')
-        for r in make_seqs(a.root, mus, ks, a.n, a.len, a.seeds, a.dry):
+        mu_n = {}
+        if a.mu_n:
+            with open(a.mu_n) as f:
+                mu_n = {(r['alpha'], int(r['n_sites'])): float(r['mu']) for r in csv.DictReader(f)}
+        for r in make_seqs(a.root, mus, ks, a.n, a.len, a.seeds, a.dry, mu_n):
             print(','.join(map(str, r)))
     else:
         print(f'{utilisation(a.csv, a.n_sites, a.window):.4f}')

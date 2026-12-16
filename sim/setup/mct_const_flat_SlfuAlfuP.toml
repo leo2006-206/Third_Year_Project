@@ -1,0 +1,11 @@
+# DAG feature set (launcher H95 ticket F1): lb = mct_const_flat_none.toml; feature keys copied from
+# real2sim.py on stat/sitefix/seed2037/run_a1.2_c1/mct_SlfuAlfuP_1.csv (segment cache FIXED 100 MiB for every N, user 12-16 08:3x)
+lb = "mct_const_flat"
+features = "SlfuAlfuP"
+segment_cache_mib = 100
+segment_cache_policy = "lfu"
+prefetch = 1
+prefetch_window_s = 30.0
+prefetch_hold_s = 30.0
+asset_cache_mib = 50
+asset_cache_policy = "lfu"

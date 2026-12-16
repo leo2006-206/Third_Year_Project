@@ -90,6 +90,18 @@ class TestRate(unittest.TestCase):
             self.assertAlmostEqual(sl.pooled_k([m, m2], '0.5'), 1800 / 300)
             self.assertAlmostEqual(sl.pooled_k([m, m2], '1.2'), 7.0)
 
+    def test_make_seqs_per_n_mu(self):
+        # mu_n (alpha, N) -> mu overrides the flat mu: viewer rate + index target follow the per-N capacity
+        with tempfile.TemporaryDirectory() as d:
+            rows = sl.make_seqs(d, {'1.2': 0.25}, {'1.2': 8.0}, [1, 4], [600], [2037], dry=True,
+                                mu_n={('1.2', 4): 0.20})
+            by_n = {r[1]: r for r in rows}
+            self.assertEqual(by_n[1][4], f'{0.8 * 1 * 0.25 / 8:.6f}')  # no override -> flat mu
+            self.assertEqual(by_n[4][4], f'{0.8 * 4 * 0.20 / 8:.6f}')
+            self.assertEqual(by_n[4][5], f'{0.8 * 4 * 0.20:.4f}')
+            with self.assertRaises(KeyError):  # an override for an alpha that is not generated = caller error
+                sl.make_seqs(d, {'1.2': 0.25}, {'1.2': 8.0}, [1], [600], [2037], dry=True, mu_n={('0.5', 1): 0.2})
+
 
 if __name__ == '__main__':
     unittest.main()

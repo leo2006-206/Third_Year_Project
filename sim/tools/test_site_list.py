@@ -243,5 +243,77 @@ class TestSiteList(unittest.TestCase):
                 self.assertEqual([s['host'] for s in doc['site']], [h['name'] for h in doc['host']])
 
 
+class TestDagMix(unittest.TestCase):
+    """sim-dag B1: data-centre RTT tiers, host factor mix (quota order), clients embedded."""
+
+    def setUp(self):  # default model paths are repo-relative, like the committed settings
+        self._cwd = os.getcwd()
+        os.chdir(REPO_ROOT)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+
+    def test_quota_order_counts_and_prefix(self):
+        shares = [(1.0, 0.7), (1.2, 0.2), (0.9, 0.1)]
+        seq = site_list.quota_order(10, shares)
+        # sequential largest-deficit rule (deficit = share x k - count so far); ties -> listed order
+        self.assertEqual(seq, [1.0, 1.0, 1.2, 1.0, 1.0, 0.9, 1.0, 1.0, 1.2, 1.0])
+        self.assertEqual(seq[:1], [1.0])  # N = 1 is the main class
+        for n in range(1, 129):
+            s = site_list.quota_order(n, shares)
+            self.assertEqual(s, site_list.quota_order(128, shares)[:n])  # same site k -> same class for every N
+            for v, sh in shares:
+                self.assertLess(abs(s.count(v) - sh * n), 1.0, (n, v))  # within 1 of the exact quota
+        dc = site_list.quota_order(10, [(7.0, 0.5), (20.0, 0.3), (100.0, 0.2)])
+        self.assertEqual((dc.count(7.0), dc.count(20.0), dc.count(100.0)), (5, 3, 2))
+
+    def test_parse_mix(self):
+        self.assertEqual(site_list.parse_mix('7:0.5,20:0.3,100:0.2'), [(7.0, 0.5), (20.0, 0.3), (100.0, 0.2)])
+        for bad in ('7:0.5,20:0.4', '7', '7:-1,20:2', '', 'x:1'):
+            with self.assertRaises(ValueError, msg=bad):
+                site_list.parse_mix(bad)
+
+    def test_dc_factor_mix_and_clients_in_setting(self):
+        clients = os.path.join(REPO_ROOT, 'sim/setting/clients/c1c4_research.toml')
+        text = site_list.render_setting(n=10, dc=[(7.0, 0.5), (20.0, 0.3), (100.0, 0.2)],
+                                        factor_mix=[(1.0, 0.7), (1.2, 0.2), (0.9, 0.1)], clients=clients)
+        doc = tomllib.loads(text)
+        rtts = [s['rtt_ms'] for s in doc['site']]
+        facs = [s['factor'] for s in doc['site']]
+        self.assertEqual(rtts, [7.0, 20.0, 100.0, 7.0, 7.0, 20.0, 7.0, 100.0, 20.0, 7.0])
+        # factor mix runs WITHIN each data centre (k-th site of a DC gets the k-th factor of the quota order)
+        order = site_list.quota_order(10, [(1.0, 0.7), (1.2, 0.2), (0.9, 0.1)])
+        self.assertEqual(facs, [order[0], order[0], order[0], order[1], order[2], order[1], order[3], order[1],
+                                order[2], order[4]])
+        big = tomllib.loads(site_list.render_setting(n=128, dc=[(7.0, 0.5), (20.0, 0.3), (100.0, 0.2)],
+                                                     factor_mix=[(1.0, 0.7), (1.2, 0.2), (0.9, 0.1)]))
+        for r in (7.0, 20.0, 100.0):  # every DC holds every machine class, close to the mix
+            f = [x['factor'] for x in big['site'] if x['rtt_ms'] == r]
+            for v, sh in ((1.0, 0.7), (1.2, 0.2), (0.9, 0.1)):
+                self.assertLess(abs(f.count(v) - sh * len(f)), 1.0, (r, v))
+        only_m = tomllib.loads(site_list.render_setting(n=10, factor_mix=[(1.0, 0.7), (1.2, 0.2), (0.9, 0.1)]))
+        self.assertEqual([x['factor'] for x in only_m['site']], order)
+        self.assertTrue(all(s['b_cpu'] == 0.0 and s['heat_g'] == 0.0 for s in doc['site']))  # coloc still off
+        self.assertTrue(all(s['machine'] == 'rs' and s['name'].startswith('rs') for s in doc['site']))  # one MCT prior
+        with open(clients, 'rb') as f:
+            want = tomllib.load(f)
+        self.assertEqual(doc['clients']['name'], want['name'])
+        self.assertEqual(doc['clients']['class'], want['class'])
+
+    def test_root_unchanged_bytes(self):
+        for n in (1, 3, 4, 128):
+            p = os.path.join(REPO_ROOT, 'sim/setting/scaleup/testbed', f'rs_gpu_n{n}.toml')
+            with open(p) as f:
+                old = f.read()
+            new = site_list.render_setting(n=n, name=f'scaleup_testbed_rs_gpu_n{n}')
+            self.assertEqual(new, old, n)
+
+    def test_mix_conflicts_refused(self):
+        with self.assertRaises(ValueError):
+            site_list.render_setting(n=4, rtt_ms=5.0, dc=[(7.0, 1.0)])
+        with self.assertRaises(ValueError):
+            site_list.render_setting(n=4, factor=1.1, factor_mix=[(1.0, 1.0)])
+
+
 if __name__ == '__main__':
     unittest.main()

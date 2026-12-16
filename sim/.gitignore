@@ -5,3 +5,5 @@ setting/sampled/
 stat/_tfs/
 # site-axis sweep runs (sim/tools/site_axis.py; summary/ is small)
 fig/scaleup/*/a*/
+# settings-DAG runs (site_axis.py --node / --features; dag/summary*/ is small)
+fig/scaleup/dag/*/a*/

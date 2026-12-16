@@ -48,3 +48,4 @@ stat/sitefix/mfeature_plot/**/*.txt
 
 # sim scale-up seqs (ticket 04): large, regenerable from sim/seq/scaleup_testbed/index.csv (sim/tools/scaleup_load.py seqs)
 sim/seq/scaleup_*/a*/
+sim/seq/scaleup_dag/*/a*/

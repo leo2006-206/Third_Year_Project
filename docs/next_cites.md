@@ -375,6 +375,23 @@ number = {3},
 doi = {10.1145/2885497}
 }"
 
+DAG M MIX (12-16 05:4x, user yes; kb/specs/sim-dag/plan.md): host machine factor 1.0 on 70 % / 1.2 on 20 % / 0.9 on 10 % of physical machines, quota order 1.0 first. Slide wording: "range from our testbed + literature, shares = judgement following the literature shape".
+- SOURCED range 0.9-1.2: own testbed work factor om 1.01-1.09 vs rs 0.73-0.79 = ~1.35x spread on OUR workload [derived: kb/project/simulation/timing_model.md row 6]; generation speed ratio is workload-dependent, ~2x (A3C) to ~10x (ResNet-50, V100 vs K80) (narayanan2020gavel, above) -> 1.2x / 0.9x is the cautious end.
+- SOURCED shape (one dominant class, small minorities, several generations): Google 2011 normalised CPU capacity 0.5 on 92.7 % of machines (reiss2012, above; CAVEAT: capacity includes core count, so use the share SHAPE, not the 2x as a per-job speed); 3-5 server generations per datacentre (delimitrou2013paragon, above); EC2 CPU results fall into bands tied to the physical host, CPU CoV 21 % / 24 % on 2010 EC2 vs 0.2-1.9 % on a physical cluster (schad2010runtime, below) [V by the 12-16 report spot-check]; CPU "rather predictable" on non-bursting types, spread between instances > within one instance, no time-of-day effect (leitner2016patterns, above) [V by the 12-16 report spot-check].
+- JUDGEMENT: the exact shares 70 / 20 / 10 and "more old than new hardware". Not in the DAG: per-host lognormal noise (sigma 0.03 dedicated / 0.15 shared, entry above) -> later single-setting study with slow ratio 1.1 / 1.2 / 1.5 / 2.0 and slow share 10 / 20 / 40 %.
+- Research report: temp/2026-12-16_cloud_model_research/reports/Cloud latency models in simulators.md (term f).
+
+"@article{schad2010runtime,
+author = {Schad, J{\"o}rg and Dittrich, Jens and Quian{\'e}-Ruiz, Jorge-Arnulfo},
+year = {2010},
+title = {Runtime Measurements in the Cloud: Observing, Analyzing, and Reducing Variance},
+journal = {Proceedings of the VLDB Endowment},
+volume = {3},
+number = {1-2},
+pages = {460--471},
+doi = {10.14778/1920841.1920902}
+}" [check: volume / pages from memory; DOI confirmed 12-16]
+
 GPU vs CPU encode: NO peer-reviewed ratio found; informal NVENC vs x264 medium 720p ~2.7x (forum) [unverified] -> tier ratio = own testbed measurement (D147 Q17); cite only as 'informal reports suggest 2-3x'
 - https://forums.developer.nvidia.com/t/nvenc-pascal-vs-x264-medium-preset/70536
 - https://www.streamingmedia.com/Articles/Editorial/Featured-Articles/Hardware-Based-Transcoding-Solutions-Roundup-Testing-Performance-134039.aspx [S]
@@ -468,3 +485,5 @@ MSER-5 warm-up deletion evaluated as efficient / effective / robust [S] -> warm-
 - https://link.springer.com/content/pdf/10.1057%2Fjos.2010.19.pdf [Hoad, Robinson et al.; check exact paper]
 
 Vidur accuracy: arXiv abstract < 9 % latency error; MLSys poster says < 5 % (conflict; cite the paper's 9 %) -> D145 accuracy target ~5-10 % + same ranking (agrawal2024vidur above)
+
+DAG feature-set run (launcher H95 F1, 12-16): feature parameters taken from the REAL runs' logs, not memory -> stat/sitefix/seed2037/run_a1.2_c1/mct_SlfuAlfuCP_1_main.log 'Segment cache ON: 100 MiB, lfu', 'Coalescing ON', 'Prefetch ON: window 30 s, hold 30 s'; _site_*.log 'Asset cache ON: 50 MiB, lfu' (6 sites). Segment cache kept FIXED 100 MiB for every N (user 12-16 08:3x; testbed value, CACHE SIZE CHOICE finding).
