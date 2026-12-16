@@ -83,8 +83,9 @@ fn run() -> Result<(), String> {
 
     // PSC policy owned here: the router borrows it (its 'creating' guards live across events)
     let psc = psc_policy(&setup)?;
-    let mut router =
-        PolicyRouter::new(lb, &models, &seeds, &reqs, caches).with_features(&setup, &setting)?;
+    let mut router = PolicyRouter::new(lb, &models, &seeds, &reqs, caches)
+        .with_decisions(setting.log_level != rust_sim::config::LogLevel::Off)
+        .with_features(&setup, &setting)?;
     if let Some(p) = &psc {
         router = router.with_psc(p, &setup)?;
     }

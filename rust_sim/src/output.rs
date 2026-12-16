@@ -22,7 +22,7 @@ pub struct ReqInfo {
     pub idx: u64,
     pub sched_ms: f64,
     pub lag_ms: f64,
-    pub path: String,
+    pub path: std::sync::Arc<str>,
     pub size_bytes: u64,
     /// decode / render / encode share of work (to split the sim work into the 3 columns).
     pub stage_frac: [f64; 3],
@@ -302,6 +302,8 @@ pub struct EventLog {
     w: Option<BufWriter<File>>,
     names: Vec<String>,
     err: Option<String>,
+    /// Kept events as typed records, serialised a batch at a time (P2, declog.rs).
+    store: crate::declog::DecisionStore,
 }
 
 impl EventLog {
@@ -325,6 +327,11 @@ impl EventLog {
             w,
             names: site_names,
             err: None,
+            store: crate::declog::DecisionStore::with_capacity(if level == LogLevel::Off {
+                0
+            } else {
+                crate::declog::BATCH
+            }),
         })
     }
 
@@ -348,19 +355,26 @@ impl EventLog {
         if !keep {
             return;
         }
-        let mut v = match &t.detail {
-            Some(serde_json::Value::Object(m)) => m.clone(),
-            _ => serde_json::Map::new(),
-        };
-        v.insert("t_us".into(), t.t.into());
-        v.insert("ev".into(), t.event.into());
-        v.insert("req".into(), t.req.into());
-        if t.kind != JobKind::Real {
-            v.insert("kind".into(), t.kind.name().into());
+        self.store.add(
+            t.t,
+            t.event,
+            t.req,
+            t.kind,
+            t.site,
+            t.queue_len,
+            t.detail.as_ref(),
+        );
+        if self.store.full() {
+            self.flush_store();
         }
-        v.insert("site".into(), t.site.map(|s| self.names[s].clone()).into());
-        v.insert("qlen".into(), t.queue_len.into());
-        self.line(serde_json::Value::Object(v));
+    }
+
+    fn flush_store(&mut self) {
+        if let Some(w) = self.w.as_mut()
+            && let Err(e) = self.store.flush(w, &self.names)
+        {
+            self.err.get_or_insert(e.to_string());
+        }
     }
 
     /// One line per request (levels requests + full).
@@ -368,6 +382,7 @@ impl EventLog {
         if self.level == LogLevel::Off {
             return;
         }
+        self.flush_store();
         for (j, o) in jobs.iter().zip(out) {
             let mut v = serde_json::json!({
                 "ev": "request",
@@ -393,6 +408,7 @@ impl EventLog {
     }
 
     pub fn close(mut self) -> Result<(), String> {
+        self.flush_store();
         if let Some(mut w) = self.w.take() {
             w.flush().map_err(|e| e.to_string())?;
         }

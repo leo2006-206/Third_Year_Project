@@ -1269,12 +1269,12 @@ impl Models {
         let mut missing: Vec<&str> = vec![];
         for r in reqs {
             let in_work = match &self.work {
-                WorkKind::Sampled(w) => w.rows.contains_key(&r.path),
+                WorkKind::Sampled(w) => w.rows.contains_key(&*r.path),
                 WorkKind::Fixed(_) => true,
             };
-            let in_paths = self.paths.as_ref().is_none_or(|p| p.contains_key(&r.path));
-            if (!in_work || !in_paths) && !missing.contains(&r.path.as_str()) {
-                missing.push(&r.path);
+            let in_paths = self.paths.as_ref().is_none_or(|p| p.contains_key(&*r.path));
+            if (!in_work || !in_paths) && !missing.contains(&&*r.path) {
+                missing.push(&*r.path);
             }
         }
         if missing.is_empty() {

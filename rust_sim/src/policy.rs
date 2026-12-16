@@ -223,13 +223,14 @@ pub fn policy_config(setup: &Setup) -> Result<(PolicyConfig, BTreeMap<String, St
     Ok((cfg, used))
 }
 
+#[allow(dead_code)] // replaced by declog (P2): kept for the byte check of the prototype
 fn select_json(d: &SelectDecision) -> Value {
     match &d.detail {
         SelectDetail::Simple { policy } => json!({ "policy": policy }),
         SelectDetail::Mct(m) => json!({
             "policy": "mct",
             "pick": m.pick,
-            "estimates": m.estimates.iter().map(|e| json!({"site": e.site, "finish_s": e.finish_s})).collect::<Vec<_>>(),
+            "estimates": m.estimates.iter().map(|e| json!({"site": &*e.site, "finish_s": e.finish_s})).collect::<Vec<_>>(),
             "cost_s": m.cost_s,
             "work_s": m.work_s,
             "fallback": m.fallback,
@@ -238,7 +239,7 @@ fn select_json(d: &SelectDecision) -> Value {
         SelectDetail::Aco(a) => json!({
             "policy": "aco",
             "pick": a.pick,
-            "scores": a.scores.iter().map(|s| json!({"site": s.site, "finish_s": s.finish_s, "tau": s.tau, "prob": s.prob})).collect::<Vec<_>>(),
+            "scores": a.scores.iter().map(|s| json!({"site": &*s.site, "finish_s": s.finish_s, "tau": s.tau, "prob": s.prob})).collect::<Vec<_>>(),
             "cost_s": a.cost_s,
             "work_s": a.work_s,
             "fallback": a.fallback,
@@ -246,6 +247,7 @@ fn select_json(d: &SelectDecision) -> Value {
     }
 }
 
+#[allow(dead_code)]
 fn complete_json(d: &CompleteDecision, fb: &rust_obm::mod_load_balancer::TimesFeedback) -> Value {
     let mut v = match &d.detail {
         CompleteDetail::Simple { policy } => json!({ "policy": policy }),
@@ -410,6 +412,8 @@ pub struct PolicyRouter<'a> {
     models: &'a Models,
     seeds: &'a Seeds,
     reqs: &'a [SeqReq],
+    /// Build the per-request decision records (false = event log off: nobody reads them).
+    decisions: bool,
     tickets: Vec<Option<PolicyTicket>>,
     pub caches: Caches,
     /// Per job: (stage_frac, size_bytes) of the draw (for the CSV).
@@ -477,6 +481,12 @@ pub struct PushedJob {
 }
 
 impl<'a> PolicyRouter<'a> {
+    /// Decision records only when the event log keeps them (sim speed P1, 12-15).
+    pub fn with_decisions(mut self, on: bool) -> Self {
+        self.decisions = on;
+        self
+    }
+
     pub fn new(
         lb: PolicyLB,
         models: &'a Models,
@@ -490,6 +500,7 @@ impl<'a> PolicyRouter<'a> {
             models,
             seeds,
             reqs,
+            decisions: true,
             tickets: (0..reqs.len()).map(|_| None).collect(),
             drawn: vec![([0.0; 3], 0); reqs.len()],
             pushed: Vec::new(),
@@ -844,7 +855,7 @@ impl PolicyRouter<'_> {
             return Arrival::Lookup; // pushed jobs: the pusher already checked the caches
         }
         let reqs = self.reqs;
-        let path = &reqs[j].path;
+        let path: &str = &reqs[j].path;
         // serve_offload 0.: every real request feeds the "2 continue" rule (hits + followers too)
         if let Some(target) = self
             .prefetch
@@ -891,7 +902,7 @@ impl PolicyRouter<'_> {
             };
         }
         if self.coalesce {
-            table.insert(path.clone(), j);
+            table.insert(path.to_string(), j);
             self.coalesce_leads += 1;
         }
         Arrival::Lookup
@@ -914,10 +925,13 @@ impl Router for PolicyRouter<'_> {
             return None;
         }
         let (path, key) = match j.checked_sub(self.reqs.len()) {
-            None => (&self.reqs[j].path, self.reqs[j].idx),
+            None => (&*self.reqs[j].path, self.reqs[j].idx),
             Some(p) => {
                 let pj = &self.pushed[p];
-                (&pj.path, crate::models::pushed_key(&pj.path, pj.issue))
+                (
+                    pj.path.as_str(),
+                    crate::models::pushed_key(&pj.path, pj.issue),
+                )
             }
         };
         let (ms, h, m) =
@@ -930,15 +944,18 @@ impl Router for PolicyRouter<'_> {
 
     fn select(&mut self, j: usize, _job: &Job, _now: Time) -> Select {
         let (path, key) = match j.checked_sub(self.reqs.len()) {
-            None => (&self.reqs[j].path, self.reqs[j].idx),
+            None => (&*self.reqs[j].path, self.reqs[j].idx),
             Some(p) => {
                 let pj = &self.pushed[p];
-                (&pj.path, crate::models::pushed_key(&pj.path, pj.issue))
+                (
+                    pj.path.as_str(),
+                    crate::models::pushed_key(&pj.path, pj.issue),
+                )
             }
         };
         // PSC: the real request is sent (and priced by the LB) as its pair / rebuild path
         let psc_job = self.psc.as_ref().and_then(|p| p.jobs.get(&j));
-        let lb_path = psc_job.map_or(path.as_str(), |pj| pj.render.as_str());
+        let lb_path = psc_job.map_or(path, |pj| pj.render.as_str());
         let Some(o) = self.lb.try_select_ticket(Some(lb_path)) else {
             return Select::Park;
         };
@@ -959,11 +976,19 @@ impl Router for PolicyRouter<'_> {
         Select::Site {
             site: o.worker_idx,
             times: d.times,
-            decision: Some(select_json(&o.decision)),
+            decision: self
+                .decisions
+                .then_some(crate::declog::Detail::Select(o.decision.detail)),
         }
     }
 
-    fn complete(&mut self, j: usize, job: &Job, out: &Outcome, now: Time) -> Option<Value> {
+    fn complete(
+        &mut self,
+        j: usize,
+        job: &Job,
+        out: &Outcome,
+        now: Time,
+    ) -> Option<crate::declog::Detail> {
         let site = job.site.expect("complete of an unselected job");
         let ticket = self.tickets[j].take().expect("complete called twice");
         let fb = out.feedback();
@@ -988,7 +1013,9 @@ impl Router for PolicyRouter<'_> {
                 j,
                 serde_json::json!({ "followers": l.readers }),
             ));
-            return Some(complete_json(&d, &fb));
+            return self
+                .decisions
+                .then_some(crate::declog::Detail::Complete(d.detail, fb));
         }
         // the body is at main: the segment cache stores it (offload_cache_add, 200 only)
         let size = self.drawn[j].1 as usize;
@@ -1007,7 +1034,8 @@ impl Router for PolicyRouter<'_> {
         }
         // finish_psc: a pair's sub to the store after the client write (= this Done)
         self.psc_finish(j);
-        Some(complete_json(&d, &fb))
+        self.decisions
+            .then_some(crate::declog::Detail::Complete(d.detail, fb))
     }
 
     /// A follower got the leader's segment: its row carries the leader's size (real follower rows).

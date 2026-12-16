@@ -5,6 +5,7 @@ pub mod cli;
 pub mod clients;
 pub mod config;
 pub mod csvio;
+pub mod declog;
 pub mod des;
 pub mod engine;
 pub mod models;

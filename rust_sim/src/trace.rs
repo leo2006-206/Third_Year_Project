@@ -121,7 +121,7 @@ pub fn read_trace(path: &Path, setting: &Setting) -> Result<TraceInput, String> 
             idx,
             sched_ms: sched,
             lag_ms: lag,
-            path: t.str(r, "path")?.to_string(),
+            path: t.str(r, "path")?.into(),
             size_bytes: t.u64(r, "size_bytes")?,
             stage_frac: frac,
             ttfb_tail: from_ms(tail),

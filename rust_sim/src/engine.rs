@@ -123,12 +123,14 @@ pub enum Arrival {
 }
 
 /// What a router decides for one request at select time.
+/// (Short-lived, returned by value once per request: the typed decision is not boxed.)
+#[allow(clippy::large_enum_variant)]
 pub enum Select {
     /// Send to `site` with these (site-dependent) times; `decision` goes to the event log.
     Site {
         site: usize,
         times: JobTimes,
-        decision: Option<serde_json::Value>,
+        decision: Option<crate::declog::Detail>,
     },
     /// No site free: hold the request at main (FIFO), retry after the next complete().
     Park,
@@ -155,7 +157,7 @@ pub trait Router {
         job: &Job,
         out: &Outcome,
         now: Time,
-    ) -> Option<serde_json::Value>;
+    ) -> Option<crate::declog::Detail>;
     /// A follower got its leader's segment (leader Done + send): the router may react.
     fn released(&mut self, _j: usize, _job: &Job, _now: Time) {}
     /// Jobs pushed since the last call, in push order.
@@ -191,7 +193,7 @@ impl Router for Forced {
         _job: &Job,
         _out: &Outcome,
         _now: Time,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<crate::declog::Detail> {
         None
     }
 }
@@ -353,7 +355,7 @@ pub struct Trace {
     /// Site queue length after the event (site events only).
     pub queue_len: Option<usize>,
     /// Policy decision record (select / complete events of the sim).
-    pub detail: Option<serde_json::Value>,
+    pub detail: Option<crate::declog::Detail>,
 }
 
 #[derive(Default)]
@@ -437,7 +439,7 @@ impl Engine {
         on_trace: &mut F,
         event: &'static str,
         j: usize,
-        detail: Option<serde_json::Value>,
+        detail: Option<crate::declog::Detail>,
     ) {
         let site = self.jobs[j].site;
         on_trace(&Trace {
@@ -488,7 +490,12 @@ impl Engine {
             self.sim.schedule_at(at, Event::Timer(j));
         }
         for (event, j, detail) in router.take_notes() {
-            self.emit(on_trace, event, j, Some(detail));
+            self.emit(
+                on_trace,
+                event,
+                j,
+                Some(crate::declog::Detail::Json(detail)),
+            );
         }
     }
 
@@ -674,7 +681,9 @@ impl Engine {
             on_trace,
             "follow",
             j,
-            Some(serde_json::json!({ "leader": l })),
+            Some(crate::declog::Detail::Json(
+                serde_json::json!({ "leader": l }),
+            )),
         );
     }
 
@@ -974,7 +983,7 @@ mod tests {
             _job: &Job,
             _o: &Outcome,
             _now: Time,
-        ) -> Option<serde_json::Value> {
+        ) -> Option<crate::declog::Detail> {
             self.out_now -= 1;
             self.completed.push(j);
             None
