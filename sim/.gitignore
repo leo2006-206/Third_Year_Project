@@ -2,3 +2,6 @@
 # sampled sim outputs + generated sampled settings (user 12-07, D166): rebuild with temp/sim04c/run.sh / sim/tools/sampled_setting.py
 stat/*_sampled_*/
 setting/sampled/
+stat/_tfs/
+# site-axis sweep runs (sim/tools/site_axis.py; summary/ is small)
+fig/scaleup/*/a*/

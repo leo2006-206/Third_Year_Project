@@ -1,0 +1,3 @@
+# site-axis sweep (sim-scaleup ticket 05, sim/tools/site_axis.py): LB policy alone, no features
+lb = "throttled"
+features = "none"
