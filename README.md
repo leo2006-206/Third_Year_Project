@@ -1,6 +1,6 @@
 # Compute Offload Framework for Cloud/Edge Media Rendering in Object-Based Media
 
-Third-year project, supervised by Barry Porter (October 2026 – March 2027).
+Third-year project, supervised by Barry Porter.
 
 **Object-Based Media (OBM)** keeps the parts of a video (camera feeds, graphics, captions, a presenter) separate
 until delivery, so each viewer can pick their own combination. Rendering that combination in the browser needs a
@@ -103,7 +103,3 @@ Three settings added one at a time and together (N up to 128): **client** latenc
 - First look at features at scale: segment + asset cache still halves latency (0.4–0.5× at N = 32–128).
 
 Limitation: the simulator is validated on the 6-site testbed only, so results for N > 6 are predictions.
-
----
-
-Full operating manual (architecture, cluster setup, configuration): [breakdown.md](breakdown.md)

@@ -10,7 +10,7 @@ One run (subcommand `one`, started by `run` under ulimit -v 12000000):
   sha256 of `tfs cat` == sha256 of the raw CSV -> raw deleted (D209 / D212) -> <lb>_none_<i>.summary.json (= done marker).
   Resume: a run with its summary.json is skipped; a run without one is redone from scratch.
 Outputs: sim/fig/scaleup/<profile>/a<alpha>/L<len>/N<n>/<lb>_none_<i>.{csv.tfs,resolved.toml,summary.json}.
-  read a CSV back: ~/.local/bin/tfs-g0.1 cat <file>.csv.tfs
+  read a CSV back: ~/.local/bin/tfs-g0.2 cat <file>.csv.tfs
 
 Settings DAG (kb/specs/sim-dag/plan.md, ticket B4): --node NAME (dag_nodes.NODES) -> setting
 dag_nodes.setting_path, seq dag_nodes.seq_root (C nodes reuse the seqs of the node without C), out
@@ -57,7 +57,7 @@ import dag_nodes  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 SIM = os.path.join(REPO, 'target', 'release', 'sim')
-TFS = os.path.expanduser('~/.local/bin/tfs-g0.1')
+TFS = os.path.expanduser('~/.local/bin/tfs-g0.2')
 SEQ_ROOT = os.path.join(REPO, 'sim', 'seq', 'scaleup_testbed')
 OUT_ROOT = os.path.join(REPO, 'sim', 'fig', 'scaleup')
 POLICIES = ['rr', 'iwrr', 'esce', 'throttled', 'throttled2', 'mct', 'mct_lookup', 'mct_const', 'mct_const_flat',

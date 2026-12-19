@@ -10,6 +10,7 @@ Profile = testbed only until ticket 02 (cloud) exists: the cloud column is not d
 Latency axes are LOG (N = 1 sits ~10x above large N), ticks as plain numbers 1 2 5 10 20 ...; utilisation / spread linear.
 CLI rule (plot.md): every plotted value is printed to stdout (table per metric).
 Usage: python3 sim/tools/site_axis_plot.py [--points sim/fig/scaleup/summary/points.csv] [--out sim/fig/scaleup/summary/fig]
+       [--split]  per-length slide figures only (mean + p99, p50 + p90; mct_const left out; 'experiment' wording)
 """
 import argparse
 import csv
@@ -133,14 +134,78 @@ def paired(runs, key, base='mct'):
     return out
 
 
+SPLIT_PAIRS = [(('mean_s', 'mean latency (s)'), ('p99_s', 'p99 latency (s)')),
+               (('p50_s', 'p50 latency (s)'), ('p90_s', 'p90 latency (s)'))]
+SPLIT_DROP = ('mct_const',)  # user 12-16: same curve as mct_const_flat on identical sites
+SPLIT_VALIDITY = ('Validity: per-site model validated on the 6-site experiment (D184); N > 6 = extrapolation of LB + '
+                  'queue mechanics; identical neutral sites (RTT 0, factor 1, no co-location); clients off; no '
+                  'features. rr = iwrr here (identical sites = equal weights): lines overlap. mct_const left out (same '
+                  'as mct_const_flat on identical sites). Mean over 3 seeds (95 % CI in stdout). Log y.')
+
+
+def plot_split(rows, length, pair, out):
+    """One run length, 2 metrics (rows) x 2 alphas (columns); slide figure (user 12-16, w10_2)."""
+    alphas = sorted({r['alpha'] for r in rows}, key=float)
+    h = 9.6
+    fig, axes = plt.subplots(2, len(alphas), figsize=(18, h), squeeze=False, facecolor=SURF)
+    fig.subplots_adjust(left=0.055, right=0.99, top=1 - 1.15 / h, bottom=1.0 / h, hspace=0.3, wspace=0.12)
+    pols = [p for p in ORDER if p not in SPLIT_DROP]
+    for i, (key, label) in enumerate(pair):
+        for j, a in enumerate(alphas):
+            ax = axes[i][j]
+            ax.set_facecolor(SURF)
+            sub = [r for r in rows if r['length'] == length and r['alpha'] == a]
+            ns = sorted({r['n'] for r in sub})
+            print(f'# {LEN_NAME.get(length, length)} {key} alpha {a} | policy | ' + ' '.join(f'N{n}' for n in ns))
+            for p in pols:
+                pr = sorted((r for r in sub if r['policy'] == p), key=lambda r: r['n'])
+                if not pr:
+                    continue
+                y = [float(r[key]) for r in pr]
+                c, ls = STYLE[p]
+                ax.plot([r['n'] for r in pr], y, color=c, ls=ls, lw=1.8, marker='o', ms=3.5, label=p)
+                print(f'  {p} | ' + ' '.join(f'{v:.3g}+-{float(r[key + "_ci"] or 0):.2g}' for v, r in zip(y, pr)))
+            ax.set_xscale('log', base=2)
+            ax.set_xticks(ns)
+            ax.set_xticklabels([str(n) for n in ns])
+            ax.set_yscale('log')
+            ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
+            ax.yaxis.set_major_formatter(FuncFormatter(plain))
+            ax.yaxis.set_minor_formatter(NullFormatter())
+            ax.set_title(f'{label.split(" (")[0]}, Zipf alpha {a}', color=INK, fontsize=12)
+            ax.set_xlabel('N offload sites (load 0.8 x N x one-site capacity)', color=MUTED)
+            ax.set_ylabel(label, color=MUTED)
+            ax.grid(color=GRID, lw=0.8)
+            for sp in ('top', 'right'):
+                ax.spines[sp].set_visible(False)
+            ax.tick_params(colors=MUTED)
+    hh, lab = axes[0][0].get_legend_handles_labels()
+    fig.legend(hh, lab, loc='upper center', ncol=len(lab), frameon=False, fontsize=10.5, bbox_to_anchor=(0.5, 1 - 0.5 / h))
+    names = ' and '.join(lbl.split(' (')[0].split(' ')[0] for _, lbl in pair)
+    fig.suptitle(f'Site axis baseline (experiment profile), {LEN_NAME.get(length, length)} runs: {names} latency vs '
+                 f'number of sites', color=INK, fontsize=14, y=1 - 0.1 / h)
+    fig.text(0.055, 0.08 / h, '\n'.join(textwrap.wrap(SPLIT_VALIDITY, 230)), color=MUTED, fontsize=9.5, va='bottom')
+    fig.savefig(out, dpi=100, facecolor=SURF)
+    plt.close(fig)
+    print(f'plot -> {out}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--points', default=os.path.join(SUM, 'points.csv'))
     ap.add_argument('--runs', default=None, help='runs.csv (default: next to --points)')
     ap.add_argument('--out', default=os.path.join(SUM, 'fig'))
+    ap.add_argument('--split', action='store_true',
+                    help='ONLY the per-length slide figures: site_axis_<len>_{mean_p99,p50_p90}.png (no mct_const)')
     a = ap.parse_args()
     rows = [r for r in load(a.points) if r['profile'] == 'testbed']
     os.makedirs(a.out, exist_ok=True)
+    if a.split:
+        for L in sorted({r['length'] for r in rows}):
+            for pair in SPLIT_PAIRS:
+                tag = '_'.join(k[:-2] for k, _ in pair)
+                plot_split(rows, L, pair, os.path.join(a.out, f'site_axis_{LEN_NAME[L].replace(" ", "")}_{tag}.png'))
+        return
     for key, label, logy in METRICS:
         plot_metric(rows, key, label, logy, os.path.join(a.out, f'site_axis_{key}.png'),
                     note='Mean over 3 seeds; 95 % CI per point in stdout / points.csv (seed load noise is large at small N).')

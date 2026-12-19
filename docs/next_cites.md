@@ -487,3 +487,60 @@ MSER-5 warm-up deletion evaluated as efficient / effective / robust [S] -> warm-
 Vidur accuracy: arXiv abstract < 9 % latency error; MLSys poster says < 5 % (conflict; cite the paper's 9 %) -> D145 accuracy target ~5-10 % + same ranking (agrawal2024vidur above)
 
 DAG feature-set run (launcher H95 F1, 12-16): feature parameters taken from the REAL runs' logs, not memory -> stat/sitefix/seed2037/run_a1.2_c1/mct_SlfuAlfuCP_1_main.log 'Segment cache ON: 100 MiB, lfu', 'Coalescing ON', 'Prefetch ON: window 30 s, hold 30 s'; _site_*.log 'Asset cache ON: 50 MiB, lfu' (6 sites). Segment cache kept FIXED 100 MiB for every N (user 12-16 08:3x; testbed value, CACHE SIZE CHOICE finding).
+
+## LB policy RANK vs literature (added 2026-12-16 15:4x, supervisor question "does the rank match any paper?")
+Our rank (temp/2026-12-16_dag/rank_real_vs_sim.txt, a1.2 mean): real c1 = mct_lookup < mct < mct_const < flat < thr2 ~ aco_const ~ esce ~ iwrr < aco < throttled < rr (61.9 s, 2.5x). Sim root (RTT 0): throttled (limit 1) = mct (4.77 vs 4.88 s N32), rr / iwrr last.
+- Least-Work-Left (LWL) == Central-Queue (FCFS, = our throttled limit 1) for any job sequence; LWL = M/G/h; Round-Robin ~ Random (each host an E_h/G/1, high service variability dominates). [V] schroeder2000 Sec 3 p.6 + Sec 2 citing harchol1999 [12]. Matches: sim root throttled ties mct (zero dispatch gap); rr worst. Real throttled loses only through the 0.7 s/job idle gap the theory assumes 0 (scaleup.md THROTTLED vs THROTTLED2).
+- LWL is beaten by size-based SITA-E 2-4x in slowdown under heavy-tailed sizes (schroeder2000 Sec 3). [V] Not tested by us (possible future policy; our render times are not heavy-tailed: check).
+- CloudAnalyst RR / ESCE / Throttled: mean overall response 264.48 / 271.87 / 271.88 ms (Table 13), DC processing 2.18 / 9.65 / 9.65 ms; RR best but within 3 %, network dominates, identical VMs, light load. [V] najafabadi2025 Table 13 (arXiv 2507.11899v2). Opposite of our rr rank: explained by identical VMs + low load (our sites differ in speed, rho 0.8). Other CloudAnalyst papers disagree with each other (some throttled best) [S search summary only].
+- Braun 2001 (already above): MCT / Min-min family; PDF fetch 403, ranking of MCT vs OLB NOT verified [check].
+- Prequal (already above): latency/in-flight-aware beats load counts in production = same direction as mct > esce / rr.
+
+"@inproceedings{schroeder2000supercomputing,
+author = {Schroeder, Bianca and Harchol-Balter, Mor},
+year = {2000},
+title = {Evaluation of Task Assignment Policies for Supercomputing Servers: The Case for Load Unbalancing and Fairness},
+booktitle = {Proceedings of the 9th IEEE International Symposium on High Performance Distributed Computing (HPDC)},
+url = {https://www.cs.cmu.edu/~harchol/Papers/hpdc00.pdf}
+}" [check pages / doi]
+
+"@article{harchol1999taskassign,
+author = {Harchol-Balter, Mor and Crovella, Mark E. and Murta, Cristina D.},
+year = {1999},
+title = {On Choosing a Task Assignment Policy for a Distributed Server System},
+journal = {Journal of Parallel and Distributed Computing},
+volume = {59},
+number = {2},
+pages = {204--228}
+}" [check: vol/pages from memory; equivalence proof is here per schroeder2000 ref 12]
+
+"@misc{najafabadi2025cloudanalyst,
+author = {Aghasoleymani Najafabadi, Saeid and Nabavi Nia, Elaheh},
+year = {2025},
+title = {Performance Cost Tradeoffs in Intelligent Load Balancing for Multi Data Center Cloud Systems: From Static Policies to Adaptive Resource Distribution},
+note = {arXiv:2507.11899v2 (v1 title: Performance Assessment of Load Balancing Methods in Cloud Computing ... Using Cloud Analyst)},
+url = {https://arxiv.org/abs/2507.11899}
+}"
+
+## ACO result vs literature (added 2026-12-16 15:5x, supervisor: "does aco (better than rr, still bad) match a sim paper?")
+Proposal cites ACO to SHAFIQ20223910 + LB111 (= the two reviews above), no primary ACO paper. Ours: real c1 aco 24.5 s vs rr 61.9 / mct 19.4 (2.6-5.1 s behind mct, findings/lb_policy.md REPEATS); c2 ~1 s behind mct, ~ rr; sim rank 8-10 of 11 (above rr / iwrr on DAG nodes).
+- Plain ACO "results in slow Response Time and performance" (Shafiq 2022 Sec 2.3.9 p.3922, citing Aslam and Shah 2015). [V in review; primary not read] = matches "still bad".
+- Improved Central Load Balancer (Kaur and Sharma 2018, priority by VM speed / best VM) reduces response time and cost vs ACO (Shafiq 2022 Sec 2.3.x, CloudAnalyst era) [V in review] = same direction as speed-aware mct > aco.
+- Shafiq Table: Hybridized ACO & Priority Bee Colony (Kumar and Prashar 2015, CloudAnalyst) -> high DC processing time; HACOBEE (Singh and Vivek 2016) -> unstable performance; Dynamic Novel Approach with ACO -> no performance testing. [V in review]
+- Ant colony vs RR in CloudAnalyst: ~11 % better response time, ~38 % better processing time (Ragmani et al., 'A Performed Load Balancing Algorithm for Public Cloud Computing Using Ant Colony Optimization') [S search summary only: read before citing] = matches "better than rr".
+- Lohumi 2023 Sec ACO: ACO papers there are VM placement / workflow (ETA-ACO, MrLBA), not per-request dispatch vs MCT. [V]
+- Gap: no paper found that runs ACO against MCT / least-connections on per-request dispatch; ACO papers compare mostly with RR / FCFS / GA. Our own explanation (findings/lb_policy.md 'ACO parameters'): pheromone has ~nothing to learn, only beta matters, ACO -> MCT as beta -> inf.
+- CHECKED 12-16 15:5x: neither cited review compares ACO with RR. Shafiq 2022: ACO (Sec 2.3.9) and RR (Sec 2.3.3, Table of improved RR: response / processing ms) are separate sections, no head-to-head; only qualitative "ACO slow response". Lohumi 2023 Table 2 (p.134523): ACO advantage "Efficient LB", disadvantage "Limited to only simulation, not yet implemented in real time cloud environment"; Table 4 (p.134525) = tick list of which metrics each work measures, no numbers. A numeric ACO vs RR needs a primary paper (Ragmani et al. [13]/[15] in Lohumi; ~11 % over RR claim [S, unread]).
+
+## Braun 2001 vs our MCT result (added 2026-12-16 15:5x, VERIFIED 16:0x in docs/braun2001_eleven_heuristics.pdf; proposal cites BRAUN2001810 for MCT + Min-min)
+- [V] Setting (Sec 2, p.815-816): static mapping, ETC (expected time to compute) known accurately before execution; 512 tasks x 16 machines; 12 cases = consistent / inconsistent / partially-consistent x high / low task x high / low machine heterogeneity; metric = makespan; 100 ETC matrices per case. Consistent = a faster machine is faster for every task.
+- [V] Defs (Sec 3.2, p.817): OLB = next machine expected to be available, ignores execution time; MET = best execution time, ignores availability; MCT = min expected completion time, tasks one at a time in arbitrary order ("combine the benefits of OLB and MET"); Min-min = same rule but over all unmapped tasks each step.
+- [V] Ranks (best..worst of 11): consistent (Sec 4.3, p.825-826): MCT 6th (high machine het) / 7th (low), OLB 10th, MET 11th (all tasks to one machine, order of magnitude worse). Inconsistent (Sec 4.4, p.827): MCT 5th, MET 6th, OLB 11th. Partially-consistent (Sec 4.5, p.829-830): MCT 5th, OLB 10th, MET 11th. => MCT beats OLB and MET in all 12 cases but sits mid-table: "MCT always performed around the median" (p.826); one task at a time -> no global view.
+- [V] Heterogeneity (Sec 4.5, p.830): OLB does poorly at high machine heterogeneity because bad assignments cost more; at low machine heterogeneity the penalty is much lower.
+- [V] Best: GA in all 12 cases (seeded from Min-min, improves it 5-10 %); Min-min within 12 % of the best and cheap (Sec 4.6, p.831). Metaheuristics SA / Tabu / GSA rank around or below MCT in many cases (e.g. consistent: SA 8th, Tabu 6-7th; inconsistent: SA / GSA 7-8th, Tabu 9-10th).
+- Mapping to ours: OLB ~ speed-blind policies (rr / esce / throttled: next free site, ignore speed); MET ~ none of ours; MCT = our mct (online, predicted ETC); Min-min ~ our sim 'late binding SJF' (better mean, p99 2-3x worse: findings/lb_policy.md 'Can anything beat MCT?'); ACO not in Braun, but its metaheuristics (SA, Tabu) also fail to beat MCT in many cases = same pattern as our aco.
+- MATCH: mct > speed-blind on heterogeneous real c1 (gpu / llvmpipe / cpu = close to CONSISTENT ETC), gap small on less heterogeneous c2 and on the identical-tier sim root = Braun's high vs low machine heterogeneity penalty for OLB.
+- DIFFERENT: Braun is offline batch, perfect ETC, makespan; ours online open-loop, ETC error (median 8 %, p90 21 %), mean / p99 latency. Braun's 'better than MCT' winners (GA, Min-min) need the whole batch up front, which online dispatch does not have; our clairvoyant sim (-3 to -4 s) = value of Braun's perfect-ETC assumption.
+
+## tfs-g0.2 repack of sim archives (added 2026-12-17 19:4x; storage decision, not a report claim)
+- [measured, temp/2026-12-17_tfs_g02_trial/repack.log + size_before.txt / size_after.txt] 3243 archives repacked 0.1 -> 0.2, 0 FAIL, every entry byte-exact (sha256): sim/fig/scaleup/testbed 27.13 -> 20.96 GB (-22.8 %; 10 h N512 CSVs -20 to -22 %), sim/stat/_tfs 3.48 -> 3.23 GB (-7.4 %), stat copy -2.0 %; total 30.71 -> 24.27 GB. Pack time / RAM ~ same as 0.1 (5-file trial); column query 0.06 s vs 0.34 s (0.1) on a 10 h N512 output. 43 sampled CSVs == the sha256 site_axis.py stored at run time.
